@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/
+cache/
+map_captures/
+.dmdw-browser-profile/
+dmdw_login_check.png
+백업/
+*.log
