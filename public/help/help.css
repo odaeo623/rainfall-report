@@ -1,0 +1,16 @@
+.help-dot{display:inline-flex!important;align-items:center;justify-content:center;width:18px;height:18px;min-width:18px;padding:0!important;margin:0 5px!important;border:1px solid #a6b8ca!important;border-radius:50%!important;background:#f5f8fc!important;color:#426589!important;font:600 12px Arial!important;box-shadow:none!important;vertical-align:middle;cursor:pointer}.help-dot:hover,.help-dot:focus-visible{background:#dce9f8!important}.help-dialog{width:min(440px,calc(100vw - 36px));max-width:440px;border:1px solid #b8cbe0;border-radius:14px;padding:22px;color:#183650;background:white;box-shadow:0 12px 40px #18365030}.help-dialog::backdrop{background:#142b4940}.help-dialog h3{margin:0 0 12px;font-size:18px}.help-dialog p{line-height:1.75;font-size:14px;white-space:pre-line}.help-dialog button{float:right}
+
+.help-action-wrap{position:relative;max-width:100%;min-width:0}
+.help-dot.help-action-corner,.help-dot.help-period-corner{position:absolute;z-index:3;top:5px;right:5px;margin:0!important;transform:none!important;transition:none!important}
+.main-report-actions .help-dot.help-action-corner{background:#ffffff16!important;color:#e1edff!important;border-color:#ffffff65!important;box-shadow:none!important}
+.main-report-actions .help-dot.help-action-corner:hover{background:#ffffff40!important}
+.main-report-actions .help-dot::before{content:none!important}
+.help-dot.help-period-corner{top:4px;right:4px;background:#f5f8fc!important}
+.rain-period-glass::before{margin-right:18px}
+.main-report-actions .action-icon{right:26px}
+summary .help-dot{margin:0 7px 0 0!important;flex-shrink:0}
+
+#overall-aws-metrics .overall-metric{position:relative}
+#overall-aws-metrics .help-dot.help-aws-corner{position:absolute;top:10px;right:10px;margin:0!important;z-index:1}
+
+.help-dialog{max-height:85vh;overflow:auto;box-sizing:border-box}.help-body{color:#183650}.help-readiness{padding:10px 0;border-bottom:1px solid #dbe3ed}.help-readiness h4{font-size:15px;margin:0 0 6px;line-height:1.5}.help-readiness p{margin:4px 0}.help-readiness.success h4,.help-readiness.success .help-next{color:#15803d}.help-readiness.warning h4,.help-readiness.warning .help-next{color:#b85f00}.help-readiness.error h4,.help-readiness.error .help-next{color:#dc2626}.help-readiness .help-next{font-weight:600} #aws-report-readiness > strong{flex-wrap:wrap} #aws-report-readiness .help-dot{flex-shrink:0}
