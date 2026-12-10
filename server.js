@@ -266,7 +266,7 @@ async function collect(start,end,seed=new Map()){
   if(b<=a)throw Error('종료시각은 시작시각보다 늦어야 합니다.');
   if((a%3600000)!==0||(b%3600000)!==0)throw Error('이번 버전은 정각 단위(예: 09:00~03:00)만 지원합니다.');
   const hours=(b-a)/3600000;
-  if(hours>96)throw Error('조회기간은 최대 4일입니다.');
+  if(hours>240)throw Error('조회기간은 최대 10일(240시간)입니다.');
   if(b>Date.now())throw Error('종료시각은 현재시각 이후로 설정할 수 없습니다.');
   if(!process.env.KMA_API_KEY)throw Error('.env 파일에 KMA_API_KEY를 설정하세요.');
   const groups=await loadStations();
@@ -311,6 +311,19 @@ async function collect(start,end,seed=new Map()){
   }
   const fixed={부산:159,울산:152,창원:155,통영:162,진주:192,거창:284,합천:285,밀양:288,산청:289,거제:294,남해:295};
   results._representatives={times:rainHours.map(r=>fmtKST(r.ms)),stations:CITIES.map(city=>{const list=groups[city];const st=fixed[city]?list.find(x=>x.id===String(fixed[city])):list.filter(x=>x.name.replace(/\s/g,'')===({함양:'함양군',의령:'의령군',양산:'양산시',김해:'김해시'}[city]||city)).sort((a,b)=>Number(a.id)-Number(b.id))[0];return {city,id:st?.id||null,name:st?.name||'대표지점 확인 필요',values:rainHours.map(r=>st?(r.obs?.get(st.id)??null):null)};})};
+  // RN60 ending at midnight belongs to the preceding calendar day (KST).
+  results._daily=[];
+  for(let from=a;from<b;){
+    const midnight=(Math.floor((from+9*3600000)/86400000)+1)*86400000-9*3600000;
+    const to=Math.min(b,midnight), count=(to-from)/3600000;
+    const rows=rainHours.filter(r=>r.ms>from&&r.ms<=to);
+    const sums=new Map([...allIds].map(id=>[id,{sum:0,valid:0}]));
+    for(const r of rows)for(const [id,t] of sums){const v=r.obs?.get(id);if(v!=null){t.sum+=v;t.valid++;}}
+    const day={date:fmtKST(from).slice(0,8),start:new Date(from+9*3600000).toISOString().slice(0,16),end:new Date(to+9*3600000).toISOString().slice(0,16),cities:{},points:[],partial:false};
+    for(const city of CITIES){const list=groups[city].map(st=>({...st,...sums.get(st.id)}));const top=list.filter(st=>st.valid).sort((x,y)=>y.sum-x.sum||y.valid-x.valid||x.id.localeCompare(y.id))[0];day.cities[city]={value:top?Math.round(top.sum*10)/10:null,partial:!top||top.valid<count};if(day.cities[city].partial)day.partial=true;
+      for(const st of list)if(st.valid===count&&st.lat!=null&&st.lon!=null&&Number(st.lat)>33&&Number(st.lat)<39&&Number(st.lon)>124&&Number(st.lon)<132)day.points.push({id:st.id,lat:Number(st.lat),lon:Number(st.lon),value:st.sum});
+    }results._daily.push(day);from=to;
+  }
   results._rainNarrative=analyzeRain(rainHours,allIds.size,groups);
   if(failedHours.length){
     const wet=rainHours.filter(r=>r.wet>0);
@@ -417,6 +430,54 @@ function replaceWeatherOutlook(xml, forecast, rich) {
   return xml.slice(0,begin)+out+xml.slice(end);
 }
 
+function expandDailyRainTable(xml,days,headerXml){
+  const doc=new DOMParser().parseFromString(xml,'application/xml');
+  const children=(node,name)=>Array.from(node.childNodes).filter(n=>n.nodeType===1&&n.localName===name);
+  const texts=node=>Array.from(node.getElementsByTagNameNS(XML_NS,'t'));
+  const table=Array.from(doc.getElementsByTagNameNS(XML_NS,'tbl')).find(t=>{const rows=children(t,'tr');return rows.length===2&&children(rows[0],'tc').length===21&&CITIES.every((c,i)=>texts(children(rows[0],'tc')[i+1]).map(n=>n.textContent).join('').trim()===c);});
+  if(!table)throw Error('일별 강수량 원본 표 구조 확인 실패');
+  const original=children(table,'tr')[1];
+  const header=new DOMParser().parseFromString(headerXml,'application/xml');
+  const defs=name=>Array.from(header.getElementsByTagName('*')).filter(n=>n.localName===name);
+  const borders=defs('borderFill'), chars=defs('charPr');
+  let nextBorder=Math.max(...borders.map(n=>Number(n.getAttribute('id'))))+1;
+  let nextChar=Math.max(...chars.map(n=>Number(n.getAttribute('id'))))+1;
+  const borderCache=new Map(),charCache=new Map();
+  function border(cell,top,bottom){
+    const id=cell.getAttribute('borderFillIDRef'),key=[id,top,bottom].join(':');
+    if(!borderCache.has(key)){
+      const base=borders.find(n=>n.getAttribute('id')===id);if(!base)throw Error('강수량 표 테두리 서식 없음');
+      const clone=base.cloneNode(true),newId=String(nextBorder++);clone.setAttribute('id',newId);
+      for(const [side,width] of [['topBorder',top],['bottomBorder',bottom]]){
+        const edge=children(clone,side)[0];if(!edge)throw Error('강수량 표 가로선 서식 없음');
+        edge.setAttribute('type','SOLID');edge.setAttribute('width',width+' mm');edge.setAttribute('color','#000000');
+      }
+      base.parentNode.appendChild(clone);borderCache.set(key,newId);
+    }cell.setAttribute('borderFillIDRef',borderCache.get(key));
+  }
+  function blackLabel(cell,bold){
+    for(const run of Array.from(cell.getElementsByTagNameNS(XML_NS,'run'))){
+      const id=run.getAttribute('charPrIDRef'),key=id+':'+bold;
+      if(!charCache.has(key)){
+        const base=chars.find(n=>n.getAttribute('id')===id);if(!base)throw Error('강수량 날짜 글자 서식 없음');
+        const clone=base.cloneNode(true),newId=String(nextChar++);clone.setAttribute('id',newId);clone.setAttribute('textColor','#000000');
+        if(bold&&!children(clone,'bold').length){const b=header.createElementNS(base.namespaceURI,base.prefix+':bold');clone.insertBefore(b,children(clone,'underline')[0]||null);}
+        base.parentNode.appendChild(clone);charCache.set(key,newId);
+      }run.setAttribute('charPrIDRef',charCache.get(key));
+    }
+  }
+
+  function fill(cell,value){const ts=texts(cell);if(!ts.length)throw Error('강수량 셀 텍스트 없음');ts[0].textContent=value;for(const t of ts.slice(1))t.textContent='';}
+  function address(row,index){for(const cell of children(row,'tc')){const a=children(cell,'cellAddr')[0];if(a)a.setAttribute('rowAddr',String(index));for(const p of Array.from(cell.getElementsByTagNameNS(XML_NS,'linesegarray')))p.parentNode.removeChild(p);}}
+  days.forEach((day,i)=>{const row=original.cloneNode(true),cells=children(row,'tc');fill(cells[0],day.date.slice(4,6)+'.'+day.date.slice(6)+(day.partial?'*':''));CITIES.forEach((c,j)=>{const v=day.cities[c].value;fill(cells[j+1],Number.isFinite(v)?v.toFixed(1):'-');});blackLabel(cells[0],false);for(const cell of cells)border(cell,i===0?'0.15':'0.12',i===days.length-1?'0.3':'0.12');address(row,i+1);table.insertBefore(row,original);});
+  for(const cell of children(children(table,'tr')[0],'tc'))border(cell,'0.3','0.15');
+  for(const cell of children(original,'tc'))border(cell,'0.3','0.3');
+  blackLabel(children(original,'tc')[0],true);
+  fill(children(original,'tc')[0],'전체 누적');address(original,days.length+1);table.setAttribute('rowCnt',String(days.length+2));
+  const size=children(table,'sz')[0], cellSize=children(children(original,'tc')[0],'cellSz')[0];if(size&&cellSize)size.setAttribute('height',String(Number(size.getAttribute('height'))+days.length*Number(cellSize.getAttribute('height'))));
+  for(const [group,tag] of [['borderFills','borderFill'],['charProperties','charPr']]){const node=defs(group)[0];node.setAttribute('itemCnt',String(children(node,tag).length));}
+  const serializer=new XMLSerializer();return {xml:serializer.serializeToString(doc),header:serializer.serializeToString(header)};
+}
 function replaceReport(xml, values, start, end, narrative = '', forecast = '', fireRisk = '', details = {}) {
   const startMs = parseKST(start), endMs = parseKST(end);
   const dateTitle = ms => {
@@ -541,7 +602,7 @@ function saveSnapshot(start,end,details){pruneSnapshots();while(previewSnapshots
 function getSnapshot(id,start,end){pruneSnapshots();const v=previewSnapshots.get(id);if(!v||v.start!==start||v.end!==end)throw Error('AWS 조회 결과가 없거나 만료되었습니다. AWS 강수량 조회를 먼저 실행하세요.');console.log('[AWS 보고서 재사용]',start,end);return v.details;}
 app.post('/api/preview',async(req,res)=>{try{const {start,end}=req.body;const snapshot=req.body.retryId?getSnapshot(req.body.retryId,start,end):null;const seed=snapshot?new Map(snapshot._hourResults):new Map();const details=await collect(start,end,seed);checkCancel();const previewId=saveSnapshot(start,end,details);res.json({...details,previewId});}catch(e){res.status(400).json({error:e.message});}});
 app.post('/api/attachment',async(req,res)=>{
- try{const {start,end}=req.body||{};parseKST(start);parseKST(end);const data=await loadAttachment(start);const {date,maps,stations}=data;res.json({date:stamp(date),periods:{'1m':`${dayLabel(periodStart(date,1))}~${dayLabel(date)}`,'6m':`${dayLabel(periodStart(date,6))}~${dayLabel(date)}`},maps:maps.map(({id,b})=>({id,src:'data:image/png;base64,'+b.toString('base64')})),stations});}catch(e){res.status(400).json({error:e.message});}
+ try{const {start,end}=req.body||{};if(parseKST(end)-parseKST(start)>240*3600000)throw Error('조회기간은 최대 10일(240시간)입니다.');const data=await loadAttachment(start);const {date,maps,stations}=data;res.json({date:stamp(date),periods:{'1m':`${dayLabel(periodStart(date,1))}~${dayLabel(date)}`,'6m':`${dayLabel(periodStart(date,6))}~${dayLabel(date)}`},maps:maps.map(({id,b})=>({id,src:'data:image/png;base64,'+b.toString('base64')})),stations});}catch(e){res.status(400).json({error:e.message});}
 });
 const missingMap=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAlgAAAHCCAIAAAC8ESAzAAAamUlEQVR4nO3de3ScZZ3A8Wcm95TeS0lt0xZKaQuCIhdFEVhBjh7WRRRQLC5YLiIWXFfYowIrUFBh0RV0FxSRKiqgHqhgFbVHxYIUBAQshV5oSWnpHegtmaTJzP4R6NZe0kmTMkl/n8/Jgek7zzzzZM4pX96Z9503UygUEgBElS31AgCglMrb/zVjxozSrgMA3mQnnHBCskcIQHDlW/6hvY0AsGfb8n1Qe4QAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACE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+cMnTx70wQ92MGyvQw897PHHW9etK+bDs3wut+21F/ItLSmlQmtr+zd5/oNCIaXU1tS07V3l/fp1/Iy76Zvb9v7oR4/tzMU3ZtbUbDec230pthqQUkqFwnZeln+005cCeg4hpDfJVFYePH16USMrKoq8Tu/ia69tuOaa7d614amnHt7iqzu31HDVVQ1XXbXVxqOWLy/ysMyeqYOXYkv55uYdvSyb9faXglB63HEEAPBmskdIdKOnTHERhnZeCmKyRwhAaEIIQGjeGmXPVz1y5NsfeiilVDtuXKnXsivG3X5728aNFQMHdteER86dWygUunhtCthjCCF7vmxNTf/3vKfUq9h1fd761u6dsGrkyO6dEHo1b40CEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhDS+zx7yimPjR07/zOfKfVCOufpf/qnJ484YumNN3bvtC9dd928885b8q1vde+0W3n+rLMeGzv2uTPP3K3PAiUhhPQ+zUuWNC1Y0LJ8eakX8v9evuWWxddeu2b69A7GbHjqqfWPP968ZEmRcxba2vKNjTsdtuZXv1r2/e+/+tvfFjntrml5+eWmBQtali7drc8CJeEK9eyBlt9229xzz+3so7LV1e9tatq1Z1x6442Nzz8/7NxzB5900q7NsNnGv//9peuv3/D0003z5uVbWqrq6/tMmDB04sR9zjwzZTJdnPyVX//6uYkTixx80LRpA449trNPUWhpWXn33eseeST34ou5RYtyDQ3lAwZUjx5dve++NWPG7PPJT9aMHdvZOWG3EkJK5vlPfnLFj39c5OBRl18+esqU3bqekiu0tMyfPHnZbbelfH7zxubFi5sXL37lt79detNN46ZO7XPQQV15ivymTa2vvVbselpbOzV569q1y7773SU33tjy8stbbm9pampZtmzdI4+klBquvXbIySfXX3JJv3e/u1OTw+4jhOzJjpw7t3L48Dfhido2bkwpta5f35VJXrjkkmW33ppSGvC+99Vfemmfgw8u79u38fnnV95119L/+Z/1jz/+7Mknv+OJJ8r799/lpxhy8snHFgrpjf8L6X/00W+fOXPzvY8ffPDG2bOHT568/7e/3dmZm+bNe+aDH8wtXJhSqt5337d85jN9Dz+8etSoqhEjWtetyzU05BYuXHnXXWt++cvV9967+t57R1911aj//M9d/kWgGwkhJTP25pvH/OMhHqvvuWfe+eenlN72xz/2OfjgLe8qq6nZhafI9ulT1qdPF9ZYlLaNG9s/+WucPXuXJ1kzffrSb387pVR/6aX7XX/95u19jzyy75FH7n3aaU8de2zTCy8smDx5/B13dH3N3att3bpnPvCB3KJF2aqqcbfdNvSMM1L2/48/qBgypGLIkL6HHbb3aaflGhrmTpr02h/+8OJXvlJZVzfs/PNLuGxo52AZSqZsr70qBg/e8qe8X7/2u8oHDtzqrmxtbWlX24HG559PhUJKqXHu3EJLS8eD87lc69q17T/5XG7z9uW33ppSqtl//32/9rVtH9XvqKNGfP7zKaWVP/tZ27p13bn67rD461/PLVqUqag48Oc/Hzpx4pYV3Er1qFEH339//2OOSSm98IUvtHVtHxq6hRBCV6198MH2G4XW1pV33tnx4KXf+c7DAwa0/7x4xRWbt2+cMyel1P+9782UlW33gQPe976UUqGlpemFF7pn3d1nxY9+lFLa55OfHPyhD+10cLa2dvztt6dstm3DhtX33rv7Vwc7IYT0IIXNB4lscbRID5dvbHzp+utTStmampTSossuK+achz1J24YNzUuXppQGvu99RT6ker/9qkePTu0701BqQkgP0vrqq6/fKPrIxpJbctNNLStWZCorD3nggWxVVfPSpQu/9KUOxtdfcsmxhUL7z37/9V+bt7cfDrp25sxCW9t2H7j2T39KKWUqK2vGjOnOX6DrdumkjkyXTwWB7iKE9CDNb5yvXfxZ56W1Zvr0hiuvTCkNmzSp/zHHjLjkkpTS0ptuWvC5z7V/ali8unPPTSk1LViw6LLLtr133axZL33zmymloR/7WNkbn6T2EGV9+lSNGJFSeu3Pfy7yIbmGhqZFi1JKtePG7caVQXGEkB5k/aOPtt9Y95e/lHYlxVhz333PfuQj+ebmmrFj249wGX3VVe0n1C+96aY5H/94p3I++KSThl98cUrppeuue+b973/1d79rWbasbf369U88sfDSS58+7rhCS0vN/vuP/c53urLmfC6Xb2xsW78+39LS/sfGuXM3PPnk2pkzX3nggdZ161JK6x59dMHFF8857bSnjj76xSuvLGbauk99KqW0fOrUV3/3u2LWMO/cc1M+X9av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0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQyrf8w4wZM0q1DgAoCXuEAISWKRQKpV4DAJSMPUIAQvs/Yos6GUOvYAgAAAAASUVORK5CYII=','base64');
 function readMainMaps(input,sizes){return ['rain','fire'].map((k,i)=>{const v=input?.[k];if(!v)return {id:i+1,b:missingMap,size:100};if(typeof v!=='string'||v.length>8*1024*1024||!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(v))throw Error('두 본문 지도 PNG를 모두 삽입하세요.');const b=Buffer.from(v.split(',')[1],'base64');if(b.length<33||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20)||Math.max(b.readUInt32BE(16),b.readUInt32BE(20))>2400)throw Error('잘못된 지도 PNG입니다.');const size=Number(sizes?.[k]??100);if(!Number.isFinite(size)||size<30||size>100)throw Error("지도 크기는 30~100% 범위입니다.");return {id:i+1,b,size};});}
@@ -552,7 +613,7 @@ function applyMainMaps(zip,xml,maps,fireMapTime){
 }
 app.post('/api/report',async(req,res)=>{
   try{
-    const {start,end}=req.body||{};parseKST(start);parseKST(end);
+    const {start,end}=req.body||{};if(parseKST(end)-parseKST(start)>240*3600000)throw Error('조회기간은 최대 10일(240시간)입니다.');
     if (typeof req.body?.narrative !== 'undefined' && typeof req.body.narrative !== 'string')
       throw Error('강수 경과 설명은 문자열이어야 합니다.');
     let narrative = (req.body?.narrative || '').trim().replace(/\s+/g, ' ');
@@ -673,6 +734,7 @@ app.post('/api/report',async(req,res)=>{
     // Fit only slightly overflowing generated outlook paragraphs, preserving all run styles.
     const sourceXml=await part.async('string');
     let generatedXml=replaceReport(sourceXml,values,start,end,narrative,forecast,fireRisk,details);
+    if(req.body.rainTableMode==='daily' && details._daily?.length){const expanded=expandDailyRainTable(generatedXml,details._daily,styledHeader);generatedXml=expanded.xml;styledHeader=expanded.header;}
     const outlookAt=sourceXml.indexOf('(오늘',sourceXml.indexOf('기상 전망'));
     const originalPara=sourceXml.slice(sourceXml.lastIndexOf('<hp:p ',outlookAt),sourceXml.indexOf('</hp:p>',outlookAt)+7);
     const lineWidth=Number(originalPara.match(/horzsize="(\d+)"/)?.[1]||47188);
