@@ -4,6 +4,32 @@ const JSZip = require('jszip');
 const { DOMParser, XMLSerializer } = require('@xmldom/xmldom');
 const fs = require('fs/promises');
 const path = require('path');
+
+// Local daily diagnostic logs; Render retains its normal console logging.
+if (process.env.RENDER !== 'true') {
+  const logFs = require('node:fs');
+  const {format} = require('node:util');
+  const logDir = path.join(__dirname, 'logs');
+  const secrets = Object.entries(process.env).filter(([k,v])=>/KEY|TOKEN|SECRET|PASSWORD/i.test(k)&&v&&v.length>=4).map(([,v])=>v);
+  let warned = false;
+  for (const level of ['log','info','warn','error','debug']) {
+    const original = console[level].bind(console);
+    console[level] = (...args) => {
+      try {
+        const stamp = new Date(Date.now()+9*3600000).toISOString();
+        let message = format(...args);
+        for (const secret of secrets) message = message.split(secret).join('[REDACTED]').split(encodeURIComponent(secret)).join('[REDACTED]');
+        message = message.replace(/((?:authKey|serviceKey|apiKey|access_token)=)[^&\s'"<>]+/gi,'$1[REDACTED]');
+        logFs.mkdirSync(logDir,{recursive:true});
+        logFs.appendFileSync(path.join(logDir,`rainfall-${stamp.slice(0,10)}.log`),`[${stamp.slice(0,23).replace('T',' ')} KST] [${level.toUpperCase()}] ${message}\n`,'utf8');
+      } catch (err) {
+        if (!warned) { warned=true; original('[로그 파일 저장 실패]',err.message); }
+      }
+    };
+  }
+
+}
+
 const app = express();
 const PORT = Number(process.env.PORT || 3002);
 const CITIES = ['부산','울산','거제','김해','밀양','사천','양산','창원','진주','통영','거창','고성','남해','산청','의령','창녕','하동','함안','함양','합천'];
@@ -55,8 +81,8 @@ function parseAwsAtHour(text, targetTime) {
 }
 const {setTimeout: wait}=require('node:timers/promises');
 // Bounded worker pool; stop scheduling on fatal error or cancellation.
-async function fetchRainHours(times, seed=new Map(), ids=new Set()) {
-  const deadline=Date.now()+60000;
+async function fetchRainHours(times, seed=new Map(), ids=new Set(), groups=null) {
+  const deadline=Date.now()+240000;
   const results=new Map(seed), failures=new Map(), refreshWarnings=new Map(), pending=new Set();
   const valid=v=>parseRainValue(v)!==null;
   let qcIds=new Set(ids);
@@ -79,14 +105,14 @@ async function fetchRainHours(times, seed=new Map(), ids=new Set()) {
   }
   updateQcIds();
   for(const ms of times)if(needsRefresh(ms))pending.add(ms);
-  async function pass(queue,round,concurrency){
+  async function pass(queue,round,concurrency,timeout){
     let next=0;
     async function worker(){
       while(next<queue.length&&Date.now()<deadline){
         checkCancel();const ms=queue[next++];
-        console.log(`[AWS 진행 ${round}차] ${next}/${queue.length} ${fmtKST(ms)}`);
+        console.log(`[AWS 진행 ${round}차] ${next}/${queue.length} ${fmtKST(ms)} (동시 ${concurrency}, 제한 ${timeout/1000}초)`);
         try{
-          const fresh=await fetchHourOnce(ms,null,Math.min(5000,Math.max(1,deadline-Date.now())),true);
+          const fresh=await fetchHourOnce(ms,null,Math.min(timeout,Math.max(1,deadline-Date.now())),true);
           const merged=new Map(results.get(ms)||[]);
           for(const [id,v] of fresh)if(!valid(merged.get(id)))merged.set(id,v);
           results.set(ms,merged);failures.delete(ms);refreshWarnings.delete(ms);
@@ -101,16 +127,33 @@ async function fetchRainHours(times, seed=new Map(), ids=new Set()) {
   console.log(`[AWS 캐시 정책] 전체 ${times.length}시간 / 캐시 활용 ${results.size}시간 / API 조회 ${pending.size}시간 (최근 3시간 결측 및 미확보 시간)`);
   // Resolve missing responses first, then determine period-wide station absence.
   const initial=[...pending].filter(ms=>!results.has(ms));
-  await pass(initial,1,3);
+  await pass(initial,1,3,10000);
   updateQcIds();
   const recentQueue=times.filter(ms=>results.has(ms)&&needsRefresh(ms)&&!initial.includes(ms));
-  await pass(recentQueue,1,3);
+  await pass(recentQueue,1,3,10000);
   updateQcIds();
   for(const ms of times){if(needsRefresh(ms))pending.add(ms);else pending.delete(ms);}
-  if(pending.size&&Date.now()<deadline)await pass([...pending],2,2);
+  function mandatoryReady(){
+    if(!groups||results.size/times.length<0.9||Object.keys(groups).length!==20)return false;
+    let selectedValid=0;
+    for(const stations of Object.values(groups)){
+      const ranked=stations.map(st=>{let sum=0,n=0;for(const ms of times){const v=results.get(ms)?.get(st.id);if(valid(v)){sum+=Number(v);n++;}}return {...st,sum,n};}).filter(st=>st.n>0).sort((a,b)=>b.sum-a.sum||b.n-a.n||a.id.localeCompare(b.id));
+      if(!ranked.length)return false;selectedValid+=ranked[0].n;
+    }
+    return selectedValid/(times.length*20)>=0.9;
+  }
+  for(const [round,concurrency,timeout] of [[2,2,15000],[3,1,20000]]){
+    if(round===3&&pending.size&&mandatoryReady()&&![...pending].some(recent)){console.log('[AWS 재조회 조기 종료] 필수 확보율 충족 / 3차 생략');break;}
+    if(!pending.size||Date.now()>=deadline)break;
+    await wait(Math.min(2000,Math.max(1,deadline-Date.now())),undefined,{signal:requestContext.getStore()});
+    checkCancel();
+    await pass([...pending],round,concurrency,timeout);
+    updateQcIds();
+    for(const ms of times){if(needsRefresh(ms))pending.add(ms);else pending.delete(ms);}
+  }
   updateQcIds();
   for(const ms of times){if(needsRefresh(ms))pending.add(ms);else pending.delete(ms);}
-  for(const ms of pending){if(!results.has(ms)&&!failures.has(ms))failures.set(ms,Error('전체 조회 제한시간 초과'));if(results.has(ms)&&!refreshWarnings.has(ms)&&needsRefresh(ms))refreshWarnings.set(ms,'전체 조회 제한시간 초과');}
+  for(const ms of pending){if(!results.has(ms)&&!failures.has(ms))failures.set(ms,Error(Date.now()>=deadline?'전체 조회 제한시간 초과':'추가 재조회 미실시'));if(results.has(ms)&&!refreshWarnings.has(ms)&&needsRefresh(ms))refreshWarnings.set(ms,'전체 조회 제한시간 초과');}
   return {results,failures,refreshWarnings,pending,qcIds};
 }
 async function fetchHourOnce(ms, stationId=null, timeout=5000, bypassCache=false) {
@@ -275,7 +318,7 @@ async function collect(start,end,seed=new Map()){
   const rainHours=[];
   const totals=new Map([...allIds].map(id=>[id,{sum:0,valid:0}]));
   const times=Array.from({length:hours},(_,i)=>a+(i+1)*3600000);
-  const {results:hourResults,failures,refreshWarnings,pending,qcIds}=await fetchRainHours(times,seed,allIds);
+  const {results:hourResults,failures,refreshWarnings,pending,qcIds}=await fetchRainHours(times,seed,allIds,groups);
   // Aggregate in chronological order, regardless of response order.
   for(const ms of times){
     checkCancel();
@@ -626,12 +669,13 @@ app.post('/api/report',async(req,res)=>{
     const mainMaps=readMainMaps(req.body?.mainMaps,req.body?.mapSizes);
     const fireMapTime=req.body?.fireMapTime??"11.24. 08:30 기준";if(typeof fireMapTime!=="string"||fireMapTime.length>80)throw Error("산불위험도 기준시각은 80자 이내입니다.");
     const details=req.body?.previewId?{...getSnapshot(req.body.previewId,start,end)}:Object.fromEntries(CITIES.map(c=>[c,{value:null}]));
-    if(details._failedHours?.length || CITIES.some(c=>details[c].partial||!Number.isFinite(details[c].value))) narrative += ` ※ 잠정: 확보 자료만 합산(시간 ${details._coverage?.acquired??0}/${details._coverage?.hours??0}), 결측 제외.`;
+    const coverage=details._coverage;
+    if(!coverage?.hours || coverage.acquired/coverage.hours<0.9 || CITIES.length!==20 || CITIES.some(c=>!Number.isFinite(details[c]?.value)||!(details[c]?.validHours>0)) || CITIES.reduce((n,c)=>n+(details[c]?.validHours||0),0)/(coverage.hours*CITIES.length)<0.9) throw Error('보고서 다운로드 불가: 필수 강수자료 확보율 90% 및 전체 20개 지역 산출 기준을 충족해야 합니다.');
     const missing=CITIES.filter(c=>!Number.isFinite(details[c].value));
 
     const values=Object.fromEntries(CITIES.map(c=>[c,details[c].value]));
     const templatePath=path.join(__dirname,'template','report.hwpx');
-    let templateBytes;try{templateBytes=await fs.readFile(templatePath);}catch(e){if(e.code==='ENOENT')throw Error('한글 원본 양식 파일이 없습니다. template 폴더에 report.hwpx 파일을 넣어주세요.');throw e;}
+    let templateBytes;try{templateBytes=await fs.readFile(templatePath);}catch(e){if(e.code==='ENOENT'){const err=Error('한글 원본 양식 파일이 없습니다.');err.code='REPORT_TEMPLATE_MISSING';throw err;}throw e;}
     const zip=await JSZip.loadAsync(templateBytes);
     // 원본 제목의 charPr 14는 HY헤드라인M 20pt입니다.
     // 기존 HWPX 서식을 그대로 보존하며 제목 스타일을 검증합니다.
@@ -693,10 +737,10 @@ app.post('/api/report',async(req,res)=>{
       for(const line of rich){
         const text=line.runs.map(r=>r.text).join('').trim();
         const prefix=text.match(/^(?:[○◯●•]\s*)?\(\s*(?:오늘|내일|모레|글피)[^)]*\)\s*/);
-        if(prefix){rainSection=false;dayWidth=Math.round((Number.isFinite(line.align)&&line.align>0&&line.align<=20?line.align:[...prefix[0]].reduce((n,c)=>n+(/[\u0000-\u007f]/.test(c)?0.5:1),0))*fontHeight);}
+        if(prefix){rainSection=false;dayWidth=4200;}
         if(/^[*＊※]/.test(text))rainSection=true;
         const width=rainSection?Math.round(fontHeight/2):dayWidth;
-        const left=350+(prefix?0:width)+line.indent*1000;
+        const left=prefix?350:350+width+line.indent*1000;
         const hang=prefix?-width:0;
         const key=left+':'+hang;
         if(!alignStyles.has(key)){
@@ -709,17 +753,17 @@ app.post('/api/report',async(req,res)=>{
       details._forecastRich=rich;
     }
     // Expand only the upper rainfall paragraphs; leave forecast alignment untouched.
-    const upperSpacing=load<=10?150:load<=16?130:load<=20?115:spacingCap;
+    const upperSpacing=load<=7?130:load<=10?115:100;
     for(const id of [28,29,30,31]){
       const pattern=new RegExp('<hh:paraPr\\b[^>]*\\bid="'+id+'"[^>]*>[\\s\\S]*?<\\/hh:paraPr>');
-      styledHeader=styledHeader.replace(pattern,p=>p.replace(/<hh:lineSpacing type="PERCENT" value="(\d+)"/g,(_,v)=>`<hh:lineSpacing type="PERCENT" value="${Math.max(Number(v),upperSpacing)}"`));
+      styledHeader=styledHeader.replace(pattern,p=>p.replace(/<hh:lineSpacing type="PERCENT" value="(\d+)"/g,(_,v)=>`<hh:lineSpacing type="PERCENT" value="${upperSpacing}"`));
     }
     console.log(`[HWPX 상단 강수량] 줄간격 ${upperSpacing}% / 예상 본문 부하 ${load}`);
     // Small local gaps, only when the estimated body load permits them.
     for(const [id,source,before,after] of [[200,27,600,100],[201,25,100,100]]){
       const pattern=new RegExp('<hh:paraPr\\b[^>]*\\bid="'+source+'"[^>]*>[\\s\\S]*?<\\/hh:paraPr>');
       const original=styledHeader.match(pattern)[0];let a=0,b=0;
-      const gap=id===200?1:(load<=16?1:0);
+      const gap=load<=10?1:0;
       const clone=original.replace(/\bid="\d+"/,'id="'+id+'"').replace(/<hc:prev value="\d+"/g,()=>`<hc:prev value="${before*gap*(++a===1?1:2)}"`).replace(/<hc:next value="\d+"/g,()=>`<hc:next value="${after*gap*(++b===1?1:2)}"`);
       styledHeader=styledHeader.replace('</hh:paraProperties>',clone+'</hh:paraProperties>');
     }
@@ -751,16 +795,23 @@ app.post('/api/report',async(req,res)=>{
       const paraDef=[...styledHeader.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>[\s\S]*?<\/hh:paraPr>/g)].find(m=>m[1]===paraId)?.[0]||'';
       const left=Number(paraDef.match(/<hc:left value="(-?\d+)"/)?.[1]||0);
       const right=Number(paraDef.match(/<hc:right value="(-?\d+)"/)?.[1]||0);
+      const hang=Number(paraDef.match(/<hc:intent value="(-?\d+)"/)?.[1]||0);
       const available=lineWidth-Math.max(0,left)-Math.max(0,right)-200;
+      const continuation=lineWidth-Math.max(0,left-hang)-Math.max(0,right)-200;
+      const plain=runs.map(r=>r[2].replace(/&(?:amp|lt|gt|quot|apos);/g,'x')).join('');
+      const units=t=>[...t].reduce((n,c)=>n+(/^[\x00-\x7f]$/.test(c)?700:1400),0);
+      function tailAt(percent){let cap=available,used=0,tail='';for(const word of plain.match(/\S+\s*|\s+/g)||[]){const w=units(word)*(1-percent/100);if(used&&used+w>cap){cap=continuation;used=0;tail='';}used+=w;tail+=word;}return tail.trim();}
+      let fit=0;const tail=tailAt(0);if(tail!==plain.trim()&&[...tail].length<=7){for(let k=1;k<=15;k++){const t=tailAt(k);if(t===plain.trim()||[...t].length>7){fit=k;break;}}}
+
       // The observed one-character overflow was rejected by the old 2800-unit gate.
       // Allow a small safety margin for the font-width approximation.
-      if(width<available-700||width>available+4500)return p;
-      const percent=Math.min(10,Math.max(3,Math.ceil((width-available)/width*100)+1));
+      if(!fit&&(width<available-700||width>available+9800))return p;
+      const percent=fit?Math.min(15,fit+1):Math.min(15,Math.max(3,Math.ceil((width-available)/width*100)+1));
       console.log(`[HWPX 기상전망 자간] -${percent}% / 예상 폭 ${Math.round(width)} / 기준 ${available}`);
       return p.replace(/<hp:run charPrIDRef="(\d+)"/g,(tag,id)=>{
         const key=id+':'+percent;if(!compactStyles.has(key)){
           const def=charDefs.get(Number(id));if(!def)return tag;
-          const newId=nextCharId++;const clone=def.replace(/\bid="\d+"/,'id="'+newId+'"').replace(/<hh:spacing\b[^>]*\/>/,sp=>sp.replace(/="(-?\d+)"/g,(_,v)=>'="'+Math.max(-10,Number(v)-percent)+'"'));
+          const newId=nextCharId++;const clone=def.replace(/\bid="\d+"/,'id="'+newId+'"').replace(/<hh:spacing\b[^>]*\/>/,sp=>sp.replace(/="(-?\d+)"/g,(_,v)=>'="'+Math.max(-15,Number(v)-percent)+'"'));
           styledHeader=styledHeader.replace('</hh:charProperties>',clone+'</hh:charProperties>');compactStyles.set(key,newId);
         }return tag.replace(/charPrIDRef="\d+"/,'charPrIDRef="'+compactStyles.get(key)+'"');
       });
@@ -799,6 +850,9 @@ app.post('/api/report',async(req,res)=>{
     }
     const blank=/<hp:p\b[^>]*paraPrIDRef="33"[^>]*>\s*(?:<hp:run charPrIDRef="12"[^>]*\/>|<hp:run charPrIDRef="12"[^>]*>\s*(?:<hp:t\s*\/>|<hp:t>\s*<\/hp:t>)?\s*<\/hp:run>)\s*(?:<hp:linesegarray>(?:(?!<\/hp:linesegarray>)[\s\S])*<\/hp:linesegarray>)?\s*<\/hp:p>\s*$/;
     while(blank.test(body))body=body.replace(blank,'');
+    // Remove any empty trailing body paragraph, irrespective of template style.
+    const emptyBody=/<hp:p\b[^>]*>(?:\s*<hp:run\b[^>]*\/>|\s*<hp:run\b[^>]*>\s*(?:<hp:t\s*\/>|<hp:t>\s*<\/hp:t>)?\s*<\/hp:run>|\s*<hp:linesegarray>(?:(?!<\/hp:linesegarray>)[\s\S])*<\/hp:linesegarray>)*\s*<\/hp:p>\s*$/;
+    while(emptyBody.test(body))body=body.replace(emptyBody,'');
     let tail=reportXml.slice(titleStart).replace(/^<hp:p\b[^>]*>/,p=>p.replace(/pageBreak="[01]"/,'pageBreak="1"'));
     // Cached layout must not override the new paragraph spacing and page break.
     reportXml=(body+tail).replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g,'');
@@ -821,7 +875,7 @@ app.post('/api/report',async(req,res)=>{
     const filename=`${start.slice(0,10)===end.slice(0,10)?shortDate(start):shortDate(start)+'~'+shortDate(end)} 관할권역 내 강수량 현황.hwpx`;
     res.setHeader('Content-Disposition',`attachment; filename="rainfall.hwpx"; filename*=UTF-8''${encodeURIComponent(filename)}`);
     res.send(buf);
-  }catch(e){console.error(e);res.status(400).json({error:e.message});}
+  }catch(e){console.error(e);const missing=e.code==='REPORT_TEMPLATE_MISSING';const remote=process.env.RENDER==='true'||!['localhost','127.0.0.1','[::1]','::1'].includes(req.hostname);res.status(missing?500:400).json({error:missing?(remote?'서버에 한글 보고서 원본 양식이 등록되어 있지 않습니다. 시스템 관리자에게 문의해 주세요.':'한글 원본 양식 파일이 없습니다. template/report.hwpx 파일을 확인해 주세요.'):e.message,code:missing?'REPORT_TEMPLATE_MISSING':undefined});}
 });
 
 // Same source and date convention as Climate Statistics V1.0.22.
@@ -948,4 +1002,5 @@ app.post('/api/fire-risk',async(req,res)=>{
  }catch(e){console.warn('[FIRE API 실패]',e.message);if(!res.headersSent)res.status(400).json({error:e.message});}
 });
 app.get('/api/radar-frame',async(req,res)=>{try{const tm=String(req.query.tm||'');if(!/^\d{12}$/.test(tm))throw Error('레이더 시각 오류');const ms=parseKST(`${tm.slice(0,4)}-${tm.slice(4,6)}-${tm.slice(6,8)}T${tm.slice(8,10)}:${tm.slice(10)}`);if(ms>Date.now()||ms%3600000)throw Error('정각 과거 시각만 지원');if(!process.env.KMA_API_KEY)throw Error('API 키 미설정');const u=new URL('https://apihub.kma.go.kr/api/typ04/url/rdr_cmp_file.php');u.search=new URLSearchParams({tm,data:'img',cmp:'cmb',authKey:process.env.KMA_RADAR_API_KEY||process.env.KMA_API_KEY});const r=await fetch(u,{signal:requestSignal(12000)});console.log('[RADAR]',tm,'HTTP',r.status);if(r.status===403||r.status===401)throw Error('레이더 API HTTP '+r.status+' — API허브 이미지자료 활용신청 및 인증키 권한을 확인하세요.');if(!r.ok)throw Error('레이더 API HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const png=b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const jpg=b[0]===255&&b[1]===216;if(!png&&!jpg)throw Error('레이더 이미지 미확보 (API 활용 권한 확인)');res.set('Cache-Control','private, max-age=86400');res.type(png?'png':'jpeg').send(b);}catch(e){res.status(502).json({error:e.message});}});
-app.listen(PORT,()=>console.log(`강수량 보고서: http://localhost:${PORT}`));
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.3\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
