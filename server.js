@@ -887,6 +887,36 @@ app.post('/api/report',async(req,res)=>{
 // Same source and date convention as Climate Statistics V1.0.22.
 const attachmentCache=new Map();
 const hydroHeaders={'Referer':'https://hydro.kma.go.kr/ext/prec_map.do','User-Agent':'Mozilla/5.0'};
+// Diagnostic only: independent of the report request, rate-limited per process.
+let hydroDiagLast=0, hydroDiagRunning=false;
+function diagnoseHydro(url){
+ if(hydroDiagRunning || Date.now()-hydroDiagLast<120000)return;
+ hydroDiagRunning=true;hydroDiagLast=Date.now();
+ const target=new URL(url), host=target.hostname;
+ const dns=require('node:dns').promises, net=require('node:net'), tls=require('node:tls'), https=require('node:https');
+ const log=(stage,msg)=>console.log(`[평년비 통신 진단] [${stage}] ${msg}`);
+ const err=e=>`${e.code||e.name||'ERROR'} ${e.message||''}`;
+ function bounded(p,ms){let t;return Promise.race([p,new Promise((_,reject)=>{t=setTimeout(()=>reject(Error('진단 시간 초과')),ms);})]).finally(()=>clearTimeout(t));}
+ function probe(address,family,secure){return new Promise(resolve=>{
+  const start=Date.now(),stage=`${secure?'TLS':'TCP'} IPv${family} ${address}`;
+  let socket,done=false;const finish=(message)=>{if(done)return;done=true;clearTimeout(timer);socket?.destroy();log(stage,`${message} / ${Date.now()-start}ms`);resolve();};
+  const timer=setTimeout(()=>finish('TIMEOUT'),12000);
+  try{socket=secure?tls.connect({host:address,port:443,servername:host,rejectUnauthorized:true}):net.connect({host:address,port:443,family});socket.once(secure?'secureConnect':'connect',()=>finish(secure?`OK ${socket.getProtocol()}`:'OK'));socket.once('error',e=>finish(err(e)));}catch(e){finish(err(e));}
+ });}
+ function direct(address,family){return new Promise(resolve=>{
+  const start=Date.now();let req,done=false;const finish=msg=>{if(done)return;done=true;clearTimeout(timer);req?.destroy();log(`HTTPS IPv${family} ${address}`,`${msg} / ${Date.now()-start}ms`);resolve();};
+  const timer=setTimeout(()=>finish('TIMEOUT'),15000);
+  try{req=https.request({hostname:address,port:443,servername:host,path:target.pathname,method:'GET',headers:{...hydroHeaders,Host:host},rejectUnauthorized:true,agent:false},res=>{const status=res.statusCode;res.destroy();finish(`HTTP ${status}`);});req.once('error',e=>finish(err(e)));req.end();}catch(e){finish(err(e));}
+ });}
+ void (async()=>{
+  log('시작',`Render=${process.env.RENDER==='true'} / ${process.platform} / Node=${process.version} / ${target.origin}${target.pathname}`);
+  const results=await Promise.allSettled([bounded(dns.lookup(host,{all:true}),5000),bounded(dns.resolve4(host),5000),bounded(dns.resolve6(host),5000)]);
+  for(const [i,r] of results.entries())log(['DNS lookup','DNS A','DNS AAAA'][i],r.status==='fulfilled'?JSON.stringify(r.value):err(r.reason));
+  const addresses=[];for(const [i,r] of results.entries())if(r.status==='fulfilled')for(const v of r.value){const address=typeof v==='string'?v:v.address;const family=net.isIP(address);if(family&&!addresses.some(a=>a.family===family))addresses.push({address,family});}
+  await Promise.all(addresses.map(async ({address,family})=>{await Promise.all([probe(address,family,false),probe(address,family,true),direct(address,family)]);}));
+  if(!addresses.length)log('연결','DNS 주소 미확보로 TCP/TLS/HTTPS 생략');
+ })().catch(e=>log('오류',err(e))).finally(()=>{hydroDiagRunning=false;log('종료','진단 완료');});
+}
 const stamp=d=>d.toISOString().slice(0,10).replace(/-/g,'');
 const dayLabel=d=>`${d.getUTCMonth()+1}.${d.getUTCDate()}.`;
 function periodStart(d,n){const x=new Date(d);const day=x.getUTCDate();x.setUTCDate(1);x.setUTCMonth(x.getUTCMonth()-n);const last=new Date(Date.UTC(x.getUTCFullYear(),x.getUTCMonth()+1,0)).getUTCDate();x.setUTCDate(Math.min(day,last)+1);return x;}
@@ -914,7 +944,7 @@ async function loadAttachment(start){
      console.log(`[붙임 지도] ${period} ${type} ${s} HTTP ${r.status} / ${Date.now()-started}ms`);
      if(!r.ok){const e=Error(`붙임 지도 HTTP ${r.status}`);e.status=r.status;throw e;}
      const b=Buffer.from(await r.arrayBuffer());if(b.length<33||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20))throw Error('붙임 지도 PNG 오류');obtained.set(id,{id,b});
-     }catch(e){console.warn(`[붙임 지도 실패] ${s} ${period} ${type} / ${Date.now()-started}ms / ${e.name}: ${e.message} / ${e.cause?.code||''}`);throw e;}
+     }catch(e){console.warn(`[붙임 지도 실패] ${s} ${period} ${type} / ${Date.now()-started}ms / ${e.name}: ${e.message} / ${e.cause?.code||''}`);if(!e.status && !requestContext.getStore()?.aborted)diagnoseHydro(url);throw e;}
     }));
     checkCancel();errors.push(...batch.filter(x=>x.status==='rejected').map(x=>x.reason));
     if(errors.some(e=>e.status===404)){missingDate=true;break;}
@@ -1033,5 +1063,5 @@ app.post('/api/fire-risk',async(req,res)=>{
  }catch(e){console.warn('[FIRE API 실패]',e.message);if(!res.headersSent)res.status(400).json({error:e.message});}
 });
 app.get('/api/radar-frame',async(req,res)=>{try{const tm=String(req.query.tm||'');if(!/^\d{12}$/.test(tm))throw Error('레이더 시각 오류');const ms=parseKST(`${tm.slice(0,4)}-${tm.slice(4,6)}-${tm.slice(6,8)}T${tm.slice(8,10)}:${tm.slice(10)}`);if(ms>Date.now()||ms%3600000)throw Error('정각 과거 시각만 지원');if(!process.env.KMA_API_KEY)throw Error('API 키 미설정');const u=new URL('https://apihub.kma.go.kr/api/typ04/url/rdr_cmp_file.php');u.search=new URLSearchParams({tm,data:'img',cmp:'cmb',authKey:process.env.KMA_RADAR_API_KEY||process.env.KMA_API_KEY});const r=await fetch(u,{signal:requestSignal(12000)});console.log('[RADAR]',tm,'HTTP',r.status);if(r.status===403||r.status===401)throw Error('레이더 API HTTP '+r.status+' — API허브 이미지자료 활용신청 및 인증키 권한을 확인하세요.');if(!r.ok)throw Error('레이더 API HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const png=b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const jpg=b[0]===255&&b[1]===216;if(!png&&!jpg)throw Error('레이더 이미지 미확보 (API 활용 권한 확인)');res.set('Cache-Control','private, max-age=86400');res.type(png?'png':'jpeg').send(b);}catch(e){res.status(502).json({error:e.message});}});
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.12\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.13\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
