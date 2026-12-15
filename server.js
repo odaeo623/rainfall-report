@@ -1063,5 +1063,22 @@ app.post('/api/fire-risk',async(req,res)=>{
  }catch(e){console.warn('[FIRE API 실패]',e.message);if(!res.headersSent)res.status(400).json({error:e.message});}
 });
 app.get('/api/radar-frame',async(req,res)=>{try{const tm=String(req.query.tm||'');if(!/^\d{12}$/.test(tm))throw Error('레이더 시각 오류');const ms=parseKST(`${tm.slice(0,4)}-${tm.slice(4,6)}-${tm.slice(6,8)}T${tm.slice(8,10)}:${tm.slice(10)}`);if(ms>Date.now()||ms%3600000)throw Error('정각 과거 시각만 지원');if(!process.env.KMA_API_KEY)throw Error('API 키 미설정');const u=new URL('https://apihub.kma.go.kr/api/typ04/url/rdr_cmp_file.php');u.search=new URLSearchParams({tm,data:'img',cmp:'cmb',authKey:process.env.KMA_RADAR_API_KEY||process.env.KMA_API_KEY});const r=await fetch(u,{signal:requestSignal(12000)});console.log('[RADAR]',tm,'HTTP',r.status);if(r.status===403||r.status===401)throw Error('레이더 API HTTP '+r.status+' — API허브 이미지자료 활용신청 및 인증키 권한을 확인하세요.');if(!r.ok)throw Error('레이더 API HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const png=b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const jpg=b[0]===255&&b[1]===216;if(!png&&!jpg)throw Error('레이더 이미지 미확보 (API 활용 권한 확인)');res.set('Cache-Control','private, max-age=86400');res.type(png?'png':'jpeg').send(b);}catch(e){res.status(502).json({error:e.message});}});
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.13\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+// Temporary fixed-source GitHub image connectivity diagnostic; no production data changes.
+app.get('/api/diagnostic/github-maps', async (req,res)=>{
+ const date='20261213', started=Date.now();
+ const names=['kma_accrn_1m','kma_rnrate_1m','kma_accrn_6m','kma_rnrate_6m'];
+ const rows=await Promise.all(names.map(async name=>{
+  const file=`${name}_${date}.png`, t=Date.now();
+  try {
+   const r=await fetch(`https://raw.githubusercontent.com/odaeo623/rainfall-maps/main/${file}`,{signal:AbortSignal.timeout(12000)});
+   const b=Buffer.from(await r.arrayBuffer());
+   const png=b.length>=33&&b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))&&b.toString('ascii',12,16)==='IHDR'&&b.readUInt32BE(16)>0&&b.readUInt32BE(20)>0;
+   return {file,status:r.status,bytes:b.length,png,ok:r.ok&&png,ms:Date.now()-t};
+  }catch(e){return {file,ok:false,ms:Date.now()-t,error:e.message,code:e.cause?.code||e.name};}
+ }));
+ const result={render:process.env.RENDER==='true',date,success:rows.filter(x=>x.ok).length,total:4,ms:Date.now()-started,rows};
+ console.log('[GitHub 평년비 진단]',JSON.stringify(result));
+ res.set('Cache-Control','no-store').json(result);
+});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.13 (GitHub 진단판)\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
