@@ -219,7 +219,7 @@ async function repairSelected(snapshot){
     while(next<jobs.length&&Date.now()<deadline){
       checkCancel();const {ms,id}=jobs[next++];attempted++;
       try{
-        const fresh=await fetchHourOnce(ms,id,Math.min(10000,Math.max(1,deadline-Date.now())));
+        const fresh=await fetchHourOnce(ms,id,Math.min(20000,Math.max(1,deadline-Date.now())));
         const value=fresh.get(id);
         if(value!=null){seed.get(ms).set(id,value);changed.add(ms);recovered++;}
         console.log('[AWS 개별 결측 보완]',fmtKST(ms),id,value??'결측 유지');
@@ -893,9 +893,10 @@ function periodStart(d,n){const x=new Date(d);const day=x.getUTCDate();x.setUTCD
 async function loadAttachment(start){
  const today=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
  const base=new Date(today+'T00:00:00Z'),key=stamp(base); let date;
- const cached=attachmentCache.get(key);if(cached&&Date.now()-cached.at<900000)return cached.data;
+ const cached=attachmentCache.get(key);if(cached&&Date.now()-cached.at<900000&&Object.values(cached.data.stations).every(x=>!x.error&&!x.missing.length))return cached.data;
  const specs=[[3,'kma_accrn','1m'],[4,'kma_accrn','6m'],[5,'kma_rnrate','1m'],[6,'kma_rnrate','6m']];
- const deadline=Date.now()+48000;
+ const deadline=Date.now()+90000;
+ console.log(`[붙임 조회 시작] ${key} / Render=${process.env.RENDER==='true'} / 지도 제한 20초 / 전체 지도 제한 90초`);
  let maps=null,lastError='자료 미제공';
  const fallback=()=>[...attachmentCache.values()].map(v=>v.data).filter(v=>stamp(v.date)<=key&&+base-+v.date<=7*86400000).sort((a,b)=>+b.date-+a.date)[0];
  for(const delta of [0,-1,-2,-3,-4,-5,-6,-7]){
@@ -903,43 +904,47 @@ async function loadAttachment(start){
   const d=new Date(+base+delta*86400000),s=stamp(d),folder=d.toISOString().slice(0,10).replace(/-/g,'/');
   const saved=attachmentCache.get(s);if(saved&&stamp(saved.data.date)===s){maps=saved.data.maps;date=d;break;}
   const obtained=new Map();
+  let missingDate=false;
   for(let attempt=0;attempt<2 && Date.now()<deadline;attempt++){
    const pending=specs.filter(([id])=>!obtained.has(id));let errors=[];
    for(let i=0;i<pending.length&&Date.now()<deadline;i+=2){
     const batch=await Promise.allSettled(pending.slice(i,i+2).map(async ([id,type,period])=>{
      checkCancel();const started=Date.now();const url=`https://hydro.kma.go.kr/ncl_data_image/OBS/KMA_RN/${folder}/${type}_${period}_${s}.png`;
-     try{const r=await fetch(url,{headers:hydroHeaders,signal:requestSignal(Math.min(10000,Math.max(1,deadline-Date.now())))});
+     try{const r=await fetch(url,{headers:hydroHeaders,signal:requestSignal(Math.min(20000,Math.max(1,deadline-Date.now())))});
      console.log(`[붙임 지도] ${period} ${type} ${s} HTTP ${r.status} / ${Date.now()-started}ms`);
      if(!r.ok){const e=Error(`붙임 지도 HTTP ${r.status}`);e.status=r.status;throw e;}
      const b=Buffer.from(await r.arrayBuffer());if(b.length<33||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20))throw Error('붙임 지도 PNG 오류');obtained.set(id,{id,b});
      }catch(e){console.warn(`[붙임 지도 실패] ${s} ${period} ${type} / ${Date.now()-started}ms / ${e.name}: ${e.message} / ${e.cause?.code||''}`);throw e;}
     }));
     checkCancel();errors.push(...batch.filter(x=>x.status==='rejected').map(x=>x.reason));
-    if(errors.some(e=>e.status===404))break;
+    if(errors.some(e=>e.status===404)){missingDate=true;break;}
    }
    if(obtained.size===4){maps=specs.map(([id])=>obtained.get(id));date=d;break;}
    lastError=errors.map(e=>e.name==='TimeoutError'?'API 미응답':e.message).join(' / ')||'조회시간 초과';
    console.warn(`[붙임 소급 조회] ${s} ${attempt+1}차: ${lastError}`);
-   if(errors.some(e=>e.status===404))break;
+   if(errors.some(e=>e.status===404)){missingDate=true;break;}
    if(fallback()){const data=fallback();console.warn(`[붙임 캐시 대체] ${stamp(data.date)}`);return {...data,fallback:true};}
   }
   if(maps)break;
+  if(!missingDate){console.warn(`[붙임 소급 중단] ${s}: 자료 미존재가 아닌 통신/응답 오류`);break;}
  }
  if(!maps){const data=fallback();if(data){console.warn(`[붙임 캐시 대체] ${stamp(data.date)}`);return {...data,fallback:true};}throw Error('붙임 지도 미확보: '+(Date.now()>=deadline?'조회시간 초과 · ':'')+lastError);}
  const stations={};
  const names={159:'부산',152:'울산',155:'창원',162:'통영',192:'진주',284:'거창',285:'합천',288:'밀양',289:'산청',294:'거제',295:'남해'};
- await Promise.all(['1m','6m'].map(async period=>{
+ for(const period of ['1m','6m']){
+ const started=Date.now();
  try{
+ console.log(`[붙임 평년비 요청] ${stamp(date)} ${period} / 제한 20초`);
  const form=new URLSearchParams({MENU5:'0',PERIOD:period,AREALIST:'',DATE:stamp(date),ORDERBTN:'',START:'',END:'',SPOT:'2',AREA:'90',radio_stn2:'2',radio_stn:'2',radio_stn3:'2'});
- const r=await fetch('https://hydro.kma.go.kr/ext/prec.do',{method:'POST',headers:{...hydroHeaders,'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','Accept':'application/json, text/javascript, */*; q=0.01','X-Requested-With':'XMLHttpRequest','Origin':'https://hydro.kma.go.kr'},body:form.toString(),signal:requestSignal(Math.min(7000,Math.max(1,deadline+7000-Date.now())))});
- if(!r.ok)throw Error(`붙임 지점자료 HTTP ${r.status}`);const j=await r.json();if(!Array.isArray(j.t2))throw Error('붙임 지점자료 없음');
+ const r=await fetch('https://hydro.kma.go.kr/ext/prec.do',{method:'POST',headers:{...hydroHeaders,'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','Accept':'application/json, text/javascript, */*; q=0.01','X-Requested-With':'XMLHttpRequest','Origin':'https://hydro.kma.go.kr'},body:form.toString(),signal:requestSignal(20000)});
+ console.log(`[붙임 평년비 응답] ${stamp(date)} ${period} HTTP ${r.status} / ${Date.now()-started}ms`);if(!r.ok)throw Error(`붙임 지점자료 HTTP ${r.status}`);const j=await r.json();if(!Array.isArray(j.t2))throw Error('붙임 지점자료 없음');
  const valid=v=>v!==null&&v!==undefined&&String(v).trim()!==''&&Number.isFinite(Number(v))&&Number(v)>=0;
  const rows=Object.entries(names).map(([id,name])=>{const x=j.t2.find(x=>Number(x.stn_cd)===Number(id));return {name,ratio:x&&valid(x.norm_ratio)?Number(x.norm_ratio):null};});
  if(!rows.some(x=>x.ratio!==null))throw Error(`붙임 ${period} 평년비 유효자료 없음`);
  stations[period]={low:rows.filter(x=>x.ratio!==null&&x.ratio<=65).sort((a,b)=>a.ratio-b.ratio),missing:rows.filter(x=>x.ratio===null).map(x=>x.name)};
  console.log(`[붙임 평년비] ${period}: ${JSON.stringify(stations[period])}`);
- }catch(e){checkCancel();stations[period]={low:[],missing:Object.values(names),error:e.name==='TimeoutError'?'API 미응답':e.message};console.warn(`[붙임 평년비 실패] ${period}: ${stations[period].error}`);}
- }));
+ }catch(e){checkCancel();stations[period]={low:[],missing:Object.values(names),error:e.name==='TimeoutError'?'API 미응답':e.message};console.warn(`[붙임 평년비 실패] ${period}: ${stations[period].error} / ${Date.now()-started}ms / ${e.name} / ${e.cause?.code||''}`);}
+ }
 
  const data={date,maps,stations};attachmentCache.set(stamp(date),{at:Date.now(),data});if(Object.values(stations).every(x=>!x.missing.length))attachmentCache.set(key,{at:Date.now(),data});while(attachmentCache.size>16)attachmentCache.delete(attachmentCache.keys().next().value);return data;
 }
@@ -1028,5 +1033,5 @@ app.post('/api/fire-risk',async(req,res)=>{
  }catch(e){console.warn('[FIRE API 실패]',e.message);if(!res.headersSent)res.status(400).json({error:e.message});}
 });
 app.get('/api/radar-frame',async(req,res)=>{try{const tm=String(req.query.tm||'');if(!/^\d{12}$/.test(tm))throw Error('레이더 시각 오류');const ms=parseKST(`${tm.slice(0,4)}-${tm.slice(4,6)}-${tm.slice(6,8)}T${tm.slice(8,10)}:${tm.slice(10)}`);if(ms>Date.now()||ms%3600000)throw Error('정각 과거 시각만 지원');if(!process.env.KMA_API_KEY)throw Error('API 키 미설정');const u=new URL('https://apihub.kma.go.kr/api/typ04/url/rdr_cmp_file.php');u.search=new URLSearchParams({tm,data:'img',cmp:'cmb',authKey:process.env.KMA_RADAR_API_KEY||process.env.KMA_API_KEY});const r=await fetch(u,{signal:requestSignal(12000)});console.log('[RADAR]',tm,'HTTP',r.status);if(r.status===403||r.status===401)throw Error('레이더 API HTTP '+r.status+' — API허브 이미지자료 활용신청 및 인증키 권한을 확인하세요.');if(!r.ok)throw Error('레이더 API HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const png=b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const jpg=b[0]===255&&b[1]===216;if(!png&&!jpg)throw Error('레이더 이미지 미확보 (API 활용 권한 확인)');res.set('Cache-Control','private, max-age=86400');res.type(png?'png':'jpeg').send(b);}catch(e){res.status(502).json({error:e.message});}});
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.11\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.12\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
