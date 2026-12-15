@@ -920,9 +920,27 @@ function diagnoseHydro(url){
 const stamp=d=>d.toISOString().slice(0,10).replace(/-/g,'');
 const dayLabel=d=>`${d.getUTCMonth()+1}.${d.getUTCDate()}.`;
 function periodStart(d,n){const x=new Date(d);const day=x.getUTCDate();x.setUTCDate(1);x.setUTCMonth(x.getUTCMonth()-n);const last=new Date(Date.UTC(x.getUTCFullYear(),x.getUTCMonth()+1,0)).getUTCDate();x.setUTCDate(Math.min(day,last)+1);return x;}
+async function loadGithubAttachment(base,key){
+ const root='https://raw.githubusercontent.com/odaeo623/rainfall-maps/main/';
+ const specs=[[3,'kma_accrn_1m'],[4,'kma_accrn_6m'],[5,'kma_rnrate_1m'],[6,'kma_rnrate_6m']];
+ const names=['부산','울산','창원','통영','진주','거창','합천','밀양','산청','거제','남해'];
+ const deadline=Date.now()+18000;
+ const signal=()=>requestSignal(Math.max(1,Math.min(5000,deadline-Date.now())));
+ const dates=[];const valid=d=>typeof d==='string'&&/^\d{8}$/.test(d)&&Array.from({length:8},(_,i)=>stamp(new Date(+base-i*86400000))).includes(d);
+ try{const r=await fetch(root+'latest.json',{signal:signal()});if(r.ok){const m=await r.json();if(valid(m.date))dates.push(m.date);}}catch(e){checkCancel();console.warn('[GitHub manifest]',e.message);}
+ for(let i=0;i<8;i++){const d=stamp(new Date(+base-i*86400000));if(!dates.includes(d))dates.push(d);}
+ for(const d of dates){
+  checkCancel();if(Date.now()>=deadline)break;
+  const rows=await Promise.allSettled(specs.map(async ([id,n])=>{const r=await fetch(root+n+'_'+d+'.png',{signal:signal()});if(!r.ok)throw Error('HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());if(b.length<33||b.length>5000000||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20)||b.toString('ascii',b.length-8,b.length-4)!=='IEND')throw Error('PNG 오류');return {id,b};}));
+  checkCancel();console.log('[GitHub 붙임]',d,rows.filter(x=>x.status==='fulfilled').length+'/4');
+  if(rows.every(x=>x.status==='fulfilled')){const date=new Date(d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6,8)+'T00:00:00Z');const stations=Object.fromEntries(['1m','6m'].map(p=>[p,{low:[],missing:[...names],error:'지점별 평년비 미확보'}]));const data={date,maps:rows.map(x=>x.value),stations};attachmentCache.set(key,{at:Date.now(),data});while(attachmentCache.size>16)attachmentCache.delete(attachmentCache.keys().next().value);return data;}
+ }
+ const old=[...attachmentCache.values()].map(x=>x.data).filter(x=>valid(stamp(x.date))).sort((a,b)=>+b.date-+a.date)[0];if(old)return {...old,fallback:true};throw Error('GitHub 붙임 지도 미확보');
+}
 async function loadAttachment(start){
  const today=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
  const base=new Date(today+'T00:00:00Z'),key=stamp(base); let date;
+ if(process.env.RENDER==='true'){const saved=attachmentCache.get(key);if(saved&&Date.now()-saved.at<300000)return saved.data;return loadGithubAttachment(base,key);}
  const cached=attachmentCache.get(key);if(cached&&Date.now()-cached.at<900000&&Object.values(cached.data.stations).every(x=>!x.error&&!x.missing.length))return cached.data;
  const specs=[[3,'kma_accrn','1m'],[4,'kma_accrn','6m'],[5,'kma_rnrate','1m'],[6,'kma_rnrate','6m']];
  const deadline=Date.now()+90000;
@@ -1080,5 +1098,5 @@ app.get('/api/diagnostic/github-maps', async (req,res)=>{
  console.log('[GitHub 평년비 진단]',JSON.stringify(result));
  res.set('Cache-Control','no-store').json(result);
 });
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.13 (GitHub 진단판)\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.14\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
