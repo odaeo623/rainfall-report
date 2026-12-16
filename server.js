@@ -46,6 +46,32 @@ app.use((req,res,next)=>{
 function checkCancel(){requestContext.getStore()?.throwIfAborted();}
 function requestSignal(ms){const signal=requestContext.getStore();return signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);}
 app.use(express.static(path.join(__dirname,'public')));
+// Local API health: shared, throttled, independent of report data/cache.
+const apiHealth={hour:{state:'checking',failures:0},day:{state:'checking',failures:0}};
+let healthJob=null,healthLast=0,healthBusy=0,healthAbort=null;
+function healthRecord(kind,ok,ms,reason=''){
+ const old=apiHealth[kind],failures=ok?0:old.failures+1;
+ apiHealth[kind]={state:ok?(ms<=2000?'good':'slow'):(failures>=2?'down':'slow'),failures,ms,at:Date.now(),reason};
+}
+async function healthProbe(kind,signal){
+ const start=Date.now(),hour=fmtKST(Math.floor(Date.now()/3600000)*3600000-3600000),day=fmtKST(Date.now()-86400000).slice(0,8);
+ const u=new URL(kind==='hour'?'https://apihub.kma.go.kr/api/typ01/cgi-bin/url/nph-aws2_min':'https://apihub.kma.go.kr/api/typ01/url/sfc_aws_day.php');
+ u.search=new URLSearchParams({... (kind==='hour'?{tm1:hour,tm2:hour,stn:'159',help:'1'}:{tm1:day,tm2:day,stn:'159',obs:'rn_day',help:'0'}),disp:'1',authKey:process.env.KMA_API_KEY||''});
+ try{const r=await fetch(u,{signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])});if(!r.ok)throw Error('HTTP '+r.status);const body=new TextDecoder('euc-kr').decode(await r.arrayBuffer());
+ const valid=kind==='hour'?parseAwsAtHour(body,hour).get('159')!=null:body.split(/\r?\n/).some(l=>{const a=l.split(',');return a[0]===day&&a[1]==='159'&&parseRainValue(a[5])!=null;});
+ if(!valid)throw Error('유효 자료 없음');if(!signal.aborted)healthRecord(kind,true,Date.now()-start);
+ }catch(e){if(!signal.aborted)healthRecord(kind,false,Date.now()-start,e.name==='TimeoutError'?'응답시간 초과':/^HTTP \d+$/.test(e.message)?e.message:'정상자료 수신 실패');}
+}
+app.use((req,res,next)=>{if(['/api/preview','/api/daily-probe','/api/report'].includes(req.path)){healthBusy++;healthAbort?.abort();let ended=false;const done=()=>{if(!ended){ended=true;healthBusy--;}};res.once('finish',done);res.once('close',done);}next();});
+app.get('/api/health-rain',async(req,res)=>{
+ if(process.env.RENDER==='true')return res.json({disabled:true});
+ if(!healthBusy&&!healthJob&&Date.now()-healthLast>=(req.query.refresh==='1'?10000:60000)){
+  healthAbort=new AbortController();const signal=healthAbort.signal;healthLast=Date.now();
+  healthJob=Promise.all([healthProbe('hour',signal),healthProbe('day',signal)]).finally(()=>{healthJob=null;healthAbort=null;});
+ }
+ if(healthJob&&!healthBusy)await healthJob;
+ res.set('Cache-Control','no-store').json({hour:apiHealth.hour,day:apiHealth.day,busy:healthBusy>0,nextCheckInMs:Math.max(0,healthLast+60000-Date.now())});
+});
 function parseKST(s) {
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(s)) throw Error('일시는 YYYY-MM-DDTHH:mm 형식이어야 합니다.');
   const ms=Date.parse(s+':00+09:00');
@@ -185,6 +211,7 @@ async function fetchHourOnce(ms, stationId=null, timeout=5000, bypassCache=false
     response = await fetch(url, {signal: requestSignal(Math.max(1,timeout))});
   } catch (error) {
     checkCancel();
+    healthRecord('hour',false,Date.now()-started,'연결 실패 또는 미응답');
     console.error('기상청 연결 오류:', error, '원인:', error.cause);
     throw Error(`기상청 API ${error.name==='TimeoutError'?'미응답':'연결 실패'}: ${error.message}${error.cause?.code ? ' (' + error.cause.code + ')' : ''}`);
   }
@@ -200,6 +227,7 @@ async function fetchHourOnce(ms, stationId=null, timeout=5000, bypassCache=false
   if(!stationId && !bypassCache && [...rows.values()].some(v=>v!==null)){
     try {await fs.mkdir(cacheDir,{recursive:true});checkCancel();await fs.writeFile(cacheFile,JSON.stringify({savedAt:Date.now(),rows:[...rows]}));}catch(e){checkCancel();console.warn('[캐시 저장 실패]',e.message);}
   }
+  if([...rows.values()].some(v=>v!==null))healthRecord('hour',true,Date.now()-started);
   console.log('[AWS 응답]',target,rows.size+'건',Date.now()-started+'ms');
   return rows;
 }
@@ -324,6 +352,11 @@ async function collect(start,end,seed=new Map()){
   const rainHours=[];
   const totals=new Map([...allIds].map(id=>[id,{sum:0,valid:0}]));
   const times=Array.from({length:hours},(_,i)=>a+(i+1)*3600000);
+  const fullDates=[];
+  for(let d=Math.ceil((a+9*3600000)/86400000)*86400000-9*3600000;d+86400000<=b;d+=86400000)fullDates.push(fmtKST(d).slice(0,8));
+  let dailyResult=null;
+  if(fullDates.length){try{dailyResult=await runDailyWorker([...allIds],fullDates);}catch(e){checkCancel();console.warn('[일자료 보완 실패]',e.message);}}
+  const dailyValues=new Map(dailyResult?.rows||[]);
   const {results:hourResults,failures,refreshWarnings,pending,qcIds}=await fetchRainHours(times,seed,allIds,groups);
   // Aggregate in chronological order, regardless of response order.
   for(const ms of times){
@@ -336,6 +369,18 @@ async function collect(start,end,seed=new Map()){
     for(const id of allIds){
       const rain=obs.get(id);
       if(rain !== undefined && rain !== null){const t=totals.get(id);t.sum+=rain;t.valid++;}
+    }
+  }
+  // Daily totals replace only whole calendar days, never individual hourly observations.
+  const actualValid=new Map([...totals].map(([id,t])=>[id,t.valid]));
+  let dailyUsed=0;
+  for(const d of fullDates){
+    const from=parseKST(`${d.slice(0,4)}-${d.slice(4,6)}-${d.slice(6,8)}T00:00`);
+    const rows=rainHours.filter(r=>r.ms>from&&r.ms<=from+86400000);
+    for(const [id,t] of totals){const v=dailyValues.get(d+':'+id);if(!Number.isFinite(v)||v<0)continue;
+      const observed=rows.map(r=>r.obs?.get(id)).filter(x=>x!=null);
+      if(observed.length===24)continue;
+      t.sum+=v-observed.reduce((n,x)=>n+x,0);t.valid+=24-observed.length;dailyUsed++;
     }
   }
   const acquired=hourResults.size;
@@ -354,8 +399,8 @@ async function collect(start,end,seed=new Map()){
     }
     console.log(`[AWS 지역 선정] ${city}: ${top?`${top.name}(${top.id}) ${top.sum.toFixed(1)}mm${top.valid<hours?'*':''} ${top.valid}/${hours}`:'산출 불가'}`);
     if(!valid.length)console.warn(`[AWS 결측] ${city}: ${stations.map(st=>`${st.name}(${st.id}) ${st.valid}/${hours}`).join(', ')}`);
-    results._stationCoverage[city]=stations.sort(sort).map(st=>({id:st.id,name:st.name,value:st.valid?Math.round(st.sum*10)/10:null,valid:st.valid,hours,selected:st.id===top?.id,missing:rainHours.filter(r=>r.obs&&r.obs.get(st.id)==null).map(r=>fmtKST(r.ms))}));
-    results[city]={value:top?Math.round(top.sum*10)/10:null,station:top?.name??null,id:top?.id??null,eligible:eligible.length,total:stations.length,partial:!!top&&top.valid<hours,validHours:top?.valid??0,hours};
+    results._stationCoverage[city]=stations.sort(sort).map(st=>({id:st.id,name:st.name,value:st.valid?Math.round(st.sum*10)/10:null,valid:actualValid.get(st.id),aggregateValid:st.valid,hours,selected:st.id===top?.id,missing:rainHours.filter(r=>r.obs&&r.obs.get(st.id)==null).map(r=>fmtKST(r.ms))}));
+    results[city]={value:top?Math.round(top.sum*10)/10:null,station:top?.name??null,id:top?.id??null,eligible:eligible.length,total:stations.length,partial:!!top&&top.valid<hours,validHours:top?actualValid.get(top.id):0,aggregateValidHours:top?.valid??0,hours};
 
   }
   const fixed={부산:159,울산:152,창원:155,통영:162,진주:192,거창:284,합천:285,밀양:288,산청:289,거제:294,남해:295};
@@ -368,6 +413,7 @@ async function collect(start,end,seed=new Map()){
     const rows=rainHours.filter(r=>r.ms>from&&r.ms<=to);
     const sums=new Map([...allIds].map(id=>[id,{sum:0,valid:0}]));
     for(const r of rows)for(const [id,t] of sums){const v=r.obs?.get(id);if(v!=null){t.sum+=v;t.valid++;}}
+    if(count===24)for(const [id,t] of sums){const v=dailyValues.get(fmtKST(from).slice(0,8)+':'+id);if(t.valid<24&&Number.isFinite(v)&&v>=0){t.sum=v;t.valid=24;}}
     const day={date:fmtKST(from).slice(0,8),start:new Date(from+9*3600000).toISOString().slice(0,16),end:new Date(to+9*3600000).toISOString().slice(0,16),cities:{},points:[],partial:false};
     for(const city of CITIES){const list=groups[city].map(st=>({...st,...sums.get(st.id)}));const top=list.filter(st=>st.valid).sort((x,y)=>y.sum-x.sum||y.valid-x.valid||x.id.localeCompare(y.id))[0];day.cities[city]={value:top?Math.round(top.sum*10)/10:null,partial:!top||top.valid<count};if(day.cities[city].partial)day.partial=true;
       for(const st of list)if(st.valid===count&&st.lat!=null&&st.lon!=null&&Number(st.lat)>33&&Number(st.lat)<39&&Number(st.lon)>124&&Number(st.lon)<132)day.points.push({id:st.id,lat:Number(st.lat),lon:Number(st.lon),value:st.sum});
@@ -385,6 +431,8 @@ async function collect(start,end,seed=new Map()){
     }else results._rainNarrative={text:'확보된 자료에서 강수 관측 없음. 미확보 시간의 강수 여부는 확인 불가.',note:'잠정 강수경과'};
   }
   results._coverage={hours,acquired,percent:100*acquired/hours};
+  results._mixedDaily={dates:fullDates,used:dailyUsed,cached:dailyResult?.cached||0,hourlyCached:dailyResult?.hourlyCached||0,newlyFetched:dailyResult?.newlyFetched||0,ms:dailyResult?.ms||0};
+  console.log('[일자료 병행]',JSON.stringify(results._mixedDaily));
   // The newest completed hour may still be awaiting publication; do not assume a permanent observation gap.
   if(b===Math.floor(Date.now()/3600000)*3600000){
     const obs=hourResults.get(b);
@@ -395,7 +443,7 @@ async function collect(start,end,seed=new Map()){
   results._qcUnobserved=[...allIds].filter(id=>!qcIds.has(id)).length;
   Object.defineProperty(results,"_retryPending",{value:pending,enumerable:false});
   Object.defineProperty(results,'_hourResults',{value:hourResults,enumerable:false});
-  results._rainPoints=Object.values(groups).flat().map(st=>({...st,...totals.get(st.id)})).filter(st=>acquired>0&&st.valid===acquired&&st.lat!=null&&st.lon!=null&&Number.isFinite(Number(st.lat))&&Number.isFinite(Number(st.lon))&&Number(st.lat)>33&&Number(st.lat)<39&&Number(st.lon)>124&&Number(st.lon)<132).map(st=>({id:st.id,lat:Number(st.lat),lon:Number(st.lon),value:st.sum}));
+  results._rainPoints=Object.values(groups).flat().map(st=>({...st,...totals.get(st.id)})).filter(st=>acquired>0&&st.valid===hours&&st.lat!=null&&st.lon!=null&&Number.isFinite(Number(st.lat))&&Number.isFinite(Number(st.lon))&&Number(st.lat)>33&&Number(st.lat)<39&&Number(st.lon)>124&&Number(st.lon)<132).map(st=>({id:st.id,lat:Number(st.lat),lon:Number(st.lon),value:st.sum}));
   checkCancel();
   console.log(`[AWS 완료] ${hours}시간 / ${Date.now()-started}ms`);
   if(failedHours.length){
@@ -649,9 +697,40 @@ const SNAPSHOT_TTL=24*3600000;
 function pruneSnapshots(){const now=Date.now();for(const [id,v] of previewSnapshots)if(now-v.at>=SNAPSHOT_TTL)previewSnapshots.delete(id);}
 function saveSnapshot(start,end,details){pruneSnapshots();while(previewSnapshots.size>=100)previewSnapshots.delete(previewSnapshots.keys().next().value);const id=randomUUID();previewSnapshots.set(id,{start,end,details,at:Date.now()});return id;}
 function getSnapshot(id,start,end){pruneSnapshots();const v=previewSnapshots.get(id);if(!v||v.start!==start||v.end!==end)throw Error('AWS 조회 결과가 없거나 만료되었습니다. AWS 강수량 조회를 먼저 실행하세요.');console.log('[AWS 보고서 재사용]',start,end);return v.details;}
+async function runDailyWorker(ids,dates){
+ const result=await new Promise((resolve,reject)=>{
+  const {execFile}=require('node:child_process');
+  const flags=process.allowedNodeEnvironmentFlags.has('--use-system-ca')?['--use-system-ca']:[];
+  execFile(process.execPath,[...flags,path.join(__dirname,'daily-rain.js'),JSON.stringify({ids,dates})],{cwd:__dirname,env:process.env,timeout:35000,maxBuffer:1024*1024,windowsHide:true,signal:requestContext.getStore()},(err,stdout)=>{
+   if(err)return reject(Error('일자료 독립 프로세스 실패: '+(err.code||err.name)));
+   try{resolve(JSON.parse(stdout));}catch{reject(Error('일자료 응답 형식 오류'));}
+  });
+ });
+ return result;
+}
+// V1.2.22: isolated daily API test, production aggregation unchanged.
+app.get('/api/daily-probe',async(req,res)=>{try{
+ const probeStarted=Date.now();
+ const end=String(req.query.end||'');if(!/^\d{8}$/.test(end))throw Error('end=YYYYMMDD required');
+ const t=Date.UTC(+end.slice(0,4),+end.slice(4,6)-1,+end.slice(6,8));
+ if(new Date(t).toISOString().slice(0,10).replace(/-/g,'')!==end||end>=fmtKST(Date.now()).slice(0,8))throw Error('완료된 날짜만 조회 가능합니다.');
+ const dates=Array.from({length:5},(_,i)=>new Date(t-(4-i)*86400000).toISOString().slice(0,10).replace(/-/g,''));
+ const groups=await loadStations(),ids=[...new Set(Object.values(groups).flat().map(s=>s.id))];
+ const result=await runDailyWorker(ids,dates);
+ const {rows,...summary}=result;
+ // Fall back to the existing hourly collector only for days still missing daily records.
+ const missingDates=[...new Set(summary.missing.map(k=>k.split(':')[0]))];
+ const values=new Map(rows);let fallback=0;
+ if(missingDates.length){
+  const times=missingDates.flatMap(d=>{const a=Date.UTC(+d.slice(0,4),+d.slice(4,6)-1,+d.slice(6,8))-9*3600000;return Array.from({length:24},(_,i)=>a+(i+1)*3600000);});
+  const {results}=await fetchRainHours(times,new Map(),new Set(ids),null);
+  for(const k of summary.missing){const [d,id]=k.split(':');const a=Date.UTC(+d.slice(0,4),+d.slice(4,6)-1,+d.slice(6,8))-9*3600000;let sum=0,n=0;for(let h=1;h<=24;h++){const v=parseRainValue(results.get(a+h*3600000)?.get(id));if(v!==null){sum+=v;n++;}}if(n===24){values.set(k,Math.round(sum*10)/10);fallback++;}}
+ }
+ res.json({dates,stations:ids.length,...summary,valid:values.size,missing:summary.missing.filter(k=>!values.has(k)),hourlyFallback:fallback,totalMs:Date.now()-probeStarted,...(req.query.detail==='1'?{rows:[...values]}:{})});
+ }catch(e){res.status(400).json({error:e.message});}});
 app.post('/api/preview',async(req,res)=>{try{const {start,end}=req.body;const snapshot=req.body.retryId?getSnapshot(req.body.retryId,start,end):null;const seed=snapshot?new Map(snapshot._hourResults):new Map();const details=await collect(start,end,seed);checkCancel();const previewId=saveSnapshot(start,end,details);res.json({...details,previewId});}catch(e){res.status(400).json({error:e.message});}});
 app.post('/api/attachment',async(req,res)=>{
- try{const {start,end}=req.body||{};if(parseKST(start)<earliestRainStart(parseKST(end)))throw Error('강수시작은 종료일 기준 5일 전 00시부터 설정할 수 있습니다.');const data=await loadAttachment(start);const {date,maps,stations}=data;res.json({fallback:!!data.fallback,date:stamp(date),periods:{'1m':`${dayLabel(periodStart(date,1))}~${dayLabel(date)}`,'6m':`${dayLabel(periodStart(date,6))}~${dayLabel(date)}`},maps:maps.map(({id,b})=>({id,src:'data:image/png;base64,'+b.toString('base64')})),stations});}catch(e){res.status(400).json({error:e.message});}
+ try{const {start,end}=req.body||{};if(parseKST(start)<earliestRainStart(parseKST(end)))throw Error('강수시작은 종료일 기준 5일 전 00시부터 설정할 수 있습니다.');const data=await loadAttachment(start);const {date,maps,stations}=data;res.json({fallback:!!data.fallback,older:!!data.older,source:data.source||'hydro',date:stamp(date),periods:{'1m':`${dayLabel(periodStart(date,1))}~${dayLabel(date)}`,'6m':`${dayLabel(periodStart(date,6))}~${dayLabel(date)}`},maps:maps.map(({id,b})=>({id,src:'data:image/png;base64,'+b.toString('base64')})),stations});}catch(e){res.status(400).json({error:e.message});}
 });
 const missingMap=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAlgAAAHCCAIAAAC8ESAzAAAamUlEQVR4nO3de3ScZZ3A8Wcm95TeS0lt0xZKaQuCIhdFEVhBjh7WRRRQLC5YLiIWXFfYowIrUFBh0RV0FxSRKiqgHqhgFbVHxYIUBAQshV5oSWnpHegtmaTJzP4R6NZe0kmTMkl/n8/Jgek7zzzzZM4pX96Z9503UygUEgBElS31AgCglMrb/zVjxozSrgMA3mQnnHBCskcIQHDlW/6hvY0AsGfb8n1Qe4QAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhOz5cgsXPjZ27GNjx66ZPr3Ua9kVz02c+MShh77w7/9ezOAVP/zhQ337PtS3b+vatTsaM7Om5sFM5sUrrui+NUIvVl7qBcBul9+0qWnBgpRSfsOGUq9lVzTNm7fhqaeqR48uZnChtbWtd/6aUCpCCK978YorGq65Zhce+N5cLltV1e3rKaEFF1208q67qvfd9x2PPVbM+NX33jvv/PNTSoc9+WRVff1uXh10MyGkl3kwkyly5D5nnjn+jjt262I6688VFYXW1o7HjL7yylFf+UqRE86sqcnnctu96+EBA7ba8pYLLhh7883FTNu2YcOm1avLt5lhRwotLZtWr04pFfL5Ih8CPYcQwutGXXFF/Re/WPz4Zd/97gtf+MKuPFM2m8lu5+P5nTZyW1XDh+ebm4scXHzYIBQhpJd59+rVW215+rjjNs6evfepp4695ZYtt3f27cpMZWVZZWXx43f57dB9r7565GWXbbt9Vn1985IlnZrqyAULdm0NwGZCSC9TMXjwVlsy5eUppWx19bZ3xdH66qsr7rhj9bRpzS+91Lx0aVmfPlUjRtROmFA3adLA449PRb+fDAEJIfR6rz344Ox//uf2g0Wr6uv3OuSQtsbGpoULNzz11Mo77xxw3HEHT5+era3t7LRNCxYU/4ks9F7OI6T3KxRSSoVCodTrKI2Wl1+efdJJbRs2DDz++CPmzHnX4sWHzpp1+DPPvGf16gN/9rPy/v1f+9Of5p533rYPzOdyrWvXtv8U/0Ej7HnsEdLrte8J5RsbuzjPkm9844VLLumOFb2pXv3979s2bsxWVR00bVrZXntt3p6pqNj7tNM2rV49/8IL19x/f6G1tf095M1euuGGl264of32vtdcs+3HltX77Xf4M88Us4bVv/jF82ef3aVfA0pHCOn1WlatSim1rFhR6oWURvs3yGSqqrLV1dveW96vX0op39SUb24uK+/c3/dMNlvWp08xI7f71NBbCCG9W27RorZ161JKG59+etudnq20vvba5l5mKyrKBw3a7rBjWlszZWXdvtTdZOCJJ2YqKtrWrZt33nlj/vu/tzxHYv3jjy+6/PKU0oDjjts2aaMuv3z0lClv5lKhZxJCerfXHnyw/Ubbxo1rH354wLHHdjB43gUXpAsuaL/d713vOvSRR3b7+na/2vHjx99++9xzzlk+derKO+/se/jhlXV1+VyuacGCxrlzXx/w4x+XepnQcwkhvduy73538+2l3/pWxyHcUw2dOLH/ccctvemmtTNnrn/yyXxTU0qpYujQwSedNOSUU/Y566yOd5QhOH896MXWPfLIulmzUkqjLr+84ZprVt93X9O8eTUHHLCj8QfeddfeH/vYm7jAN0/V8OH7XXddSmn5bbfNPffclNKR8+aV9+/flTmdPkEQQkgvtuSb30wp9T3yyNFXXbXipz/NLVy4+OtfH/eDH3Rx2j93cv9p6Mc/PuHOO7v4pF1SKBTa2gqbNhU2bdp86YkNTzyRz+VaVq7ctGrVppUrW1au3LRy5T7/+q9DzzijlEuFnkcI6a1e/f3vV91zT0pp+IUXpmy2/gtfmP/Zzy6//faBJ5ww9BOfKPXq3gzzP/vZl//3f3d079PHH7/txj5ve1sxIRx7yy37f+c7225f/NWvLv7qV7NVVe9es2a7Dyzr/Gn7UHJCSK+Ua2h47owzUj7f97DDhp55ZkrpLRdcsOKOO9bNmjX33HNrx4/f6x3v6Oycwy++eNgbh9LMPeecVXffvdehh7595sythv1l8OB8c/Poq64a8cY3bpfqE7jaLd8EzmSyVVXZ6ur2f5YPGFA+aFDF4MHlgwZV1tXV7L9/zZgx1WPGVO6zTzEzZ6uq0va+STXb/l2smUyRp1VAryCE9D75XO7Zj3xk05o1mbKyA773vddPdchmx91++xOHHppvapp98skHTZvW97DDOjVtpqKirKKi/Xa2oiKllCkr285/8TOZlFK2qqrkMRh+8cVvmTw5k8129qtE+x9zTKGlpXrffXfTwqB3EUJ6mdZXXpl9yikbnnwypTTqyiu33POrHT/+wLvvfvbUU5uXLPnbUUeNvvrqkf/xH2l7FzwqrUWXX95+el9XZTK7dr7jIb/9bTc8O+wphJDeZM199y24+OJcQ0NKafjkyaO2ycngf/mXCT/96XOf+ERh06ZFX/pSdX390IkTS7HSN9Xqe+99rvMfi4784heLvwIw7MGEkN7k1T/84fUKXnTR/jfeuN0xe596as2YMc+ffXbFkCE97aiZ9+7gavJb2u41eztWyOd3dJ36jh7V+esAwx5JCOlNxlx/fdP8+cMnTx70wQ92MGyvQw897PHHW9etK+bDs3wut+21F/ItLSmlQmtr+zd5/oNCIaXU1tS07V3l/fp1/Iy76Zvb9v7oR4/tzMU3ZtbUbDec230pthqQUkqFwnZeln+005cCeg4hpDfJVFYePH16USMrKoq8Tu/ia69tuOaa7d614amnHt7iqzu31HDVVQ1XXbXVxqOWLy/ysMyeqYOXYkv55uYdvSyb9faXglB63HEEAPBmskdIdKOnTHERhnZeCmKyRwhAaEIIQGjeGmXPVz1y5NsfeiilVDtuXKnXsivG3X5728aNFQMHdteER86dWygUunhtCthjCCF7vmxNTf/3vKfUq9h1fd761u6dsGrkyO6dEHo1b40CEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhACEJoQAhCaEAIQmhDS+zx7yimPjR07/zOfKfVCOufpf/qnJ484YumNN3bvtC9dd928885b8q1vde+0W3n+rLMeGzv2uTPP3K3PAiUhhPQ+zUuWNC1Y0LJ8eakX8v9evuWWxddeu2b69A7GbHjqqfWPP968ZEmRcxba2vKNjTsdtuZXv1r2/e+/+tvfFjntrml5+eWmBQtali7drc8CJeEK9eyBlt9229xzz+3so7LV1e9tatq1Z1x6442Nzz8/7NxzB5900q7NsNnGv//9peuv3/D0003z5uVbWqrq6/tMmDB04sR9zjwzZTJdnPyVX//6uYkTixx80LRpA449trNPUWhpWXn33eseeST34ou5RYtyDQ3lAwZUjx5dve++NWPG7PPJT9aMHdvZOWG3EkJK5vlPfnLFj39c5OBRl18+esqU3bqekiu0tMyfPHnZbbelfH7zxubFi5sXL37lt79detNN46ZO7XPQQV15ivymTa2vvVbselpbOzV569q1y7773SU33tjy8stbbm9pampZtmzdI4+klBquvXbIySfXX3JJv3e/u1OTw+4jhOzJjpw7t3L48Dfhido2bkwpta5f35VJXrjkkmW33ppSGvC+99Vfemmfgw8u79u38fnnV95119L/+Z/1jz/+7Mknv+OJJ8r799/lpxhy8snHFgrpjf8L6X/00W+fOXPzvY8ffPDG2bOHT568/7e/3dmZm+bNe+aDH8wtXJhSqt5337d85jN9Dz+8etSoqhEjWtetyzU05BYuXHnXXWt++cvV9967+t57R1911aj//M9d/kWgGwkhJTP25pvH/OMhHqvvuWfe+eenlN72xz/2OfjgLe8qq6nZhafI9ulT1qdPF9ZYlLaNG9s/+WucPXuXJ1kzffrSb387pVR/6aX7XX/95u19jzyy75FH7n3aaU8de2zTCy8smDx5/B13dH3N3att3bpnPvCB3KJF2aqqcbfdNvSMM1L2/48/qBgypGLIkL6HHbb3aaflGhrmTpr02h/+8OJXvlJZVzfs/PNLuGxo52AZSqZsr70qBg/e8qe8X7/2u8oHDtzqrmxtbWlX24HG559PhUJKqXHu3EJLS8eD87lc69q17T/5XG7z9uW33ppSqtl//32/9rVtH9XvqKNGfP7zKaWVP/tZ27p13bn67rD461/PLVqUqag48Oc/Hzpx4pYV3Er1qFEH339//2OOSSm98IUvtHVtHxq6hRBCV6198MH2G4XW1pV33tnx4KXf+c7DAwa0/7x4xRWbt2+cMyel1P+9782UlW33gQPe976UUqGlpemFF7pn3d1nxY9+lFLa55OfHPyhD+10cLa2dvztt6dstm3DhtX33rv7Vwc7IYT0IIXNB4lscbRID5dvbHzp+utTStmampTSossuK+achz1J24YNzUuXppQGvu99RT6ker/9qkePTu0701BqQkgP0vrqq6/fKPrIxpJbctNNLStWZCorD3nggWxVVfPSpQu/9KUOxtdfcsmxhUL7z37/9V+bt7cfDrp25sxCW9t2H7j2T39KKWUqK2vGjOnOX6DrdumkjkyXTwWB7iKE9CDNb5yvXfxZ56W1Zvr0hiuvTCkNmzSp/zHHjLjkkpTS0ptuWvC5z7V/ali8unPPTSk1LViw6LLLtr133axZL33zmymloR/7WNkbn6T2EGV9+lSNGJFSeu3Pfy7yIbmGhqZFi1JKtePG7caVQXGEkB5k/aOPtt9Y95e/lHYlxVhz333PfuQj+ebmmrFj249wGX3VVe0n1C+96aY5H/94p3I++KSThl98cUrppeuue+b973/1d79rWbasbf369U88sfDSS58+7rhCS0vN/vuP/c53urLmfC6Xb2xsW78+39LS/sfGuXM3PPnk2pkzX3nggdZ161JK6x59dMHFF8857bSnjj76xSuvLGbauk99KqW0fOrUV3/3u2LWMO/cc1M+X9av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0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQhBCA0IQQgNCEEIDQyrf8w4wZM0q1DgAoCXuEAISWKRQKpV4DAJSMPUIAQvs/Yos6GUOvYAgAAAAASUVORK5CYII=','base64');
 function readMainMaps(input,sizes){return ['rain','fire'].map((k,i)=>{const v=input?.[k];if(!v)return {id:i+1,b:missingMap,size:100};if(typeof v!=='string'||v.length>8*1024*1024||!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(v))throw Error('두 본문 지도 PNG를 모두 삽입하세요.');const b=Buffer.from(v.split(',')[1],'base64');if(b.length<33||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20)||Math.max(b.readUInt32BE(16),b.readUInt32BE(20))>2400)throw Error('잘못된 지도 PNG입니다.');const size=Number(sizes?.[k]??100);if(!Number.isFinite(size)||size<30||size>100)throw Error("지도 크기는 30~100% 범위입니다.");return {id:i+1,b,size};});}
@@ -926,21 +1005,21 @@ async function loadGithubAttachment(base,key){
  const names=['부산','울산','창원','통영','진주','거창','합천','밀양','산청','거제','남해'];
  const deadline=Date.now()+18000;
  const signal=()=>requestSignal(Math.max(1,Math.min(5000,deadline-Date.now())));
- const dates=[];const valid=d=>typeof d==='string'&&/^\d{8}$/.test(d)&&Array.from({length:8},(_,i)=>stamp(new Date(+base-i*86400000))).includes(d);
- try{const r=await fetch(root+'latest.json',{signal:signal()});if(r.ok){const m=await r.json();if(valid(m.date))dates.push(m.date);}}catch(e){checkCancel();console.warn('[GitHub manifest]',e.message);}
- for(let i=0;i<8;i++){const d=stamp(new Date(+base-i*86400000));if(!dates.includes(d))dates.push(d);}
+ const dates=Array.from({length:8},(_,i)=>stamp(new Date(+base-i*86400000)));
+ const valid=d=>dates.includes(d);
+ console.log('[GitHub 붙임 시작]',key,'최신 날짜부터 조회');
  for(const d of dates){
   checkCancel();if(Date.now()>=deadline)break;
-  const rows=await Promise.allSettled(specs.map(async ([id,n])=>{const r=await fetch(root+n+'_'+d+'.png',{signal:signal()});if(!r.ok)throw Error('HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());if(b.length<33||b.length>5000000||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20)||b.toString('ascii',b.length-8,b.length-4)!=='IEND')throw Error('PNG 오류');return {id,b};}));
+  const rows=await Promise.allSettled(specs.map(async ([id,n])=>{const r=await fetch(root+n+'_'+d+'.png?refresh='+Math.floor(Date.now()/60000),{signal:signal(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());if(b.length<33||b.length>5000000||b.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||b.toString('ascii',12,16)!=='IHDR'||!b.readUInt32BE(16)||!b.readUInt32BE(20)||b.toString('ascii',b.length-8,b.length-4)!=='IEND')throw Error('PNG 오류');return {id,b};}));
   checkCancel();console.log('[GitHub 붙임]',d,rows.filter(x=>x.status==='fulfilled').length+'/4');
-  if(rows.every(x=>x.status==='fulfilled')){const date=new Date(d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6,8)+'T00:00:00Z');const stations=Object.fromEntries(['1m','6m'].map(p=>[p,{low:[],missing:[...names],error:'지점별 평년비 미확보'}]));const data={date,maps:rows.map(x=>x.value),stations};attachmentCache.set(key,{at:Date.now(),data});while(attachmentCache.size>16)attachmentCache.delete(attachmentCache.keys().next().value);return data;}
+  if(rows.every(x=>x.status==='fulfilled')){const date=new Date(d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6,8)+'T00:00:00Z');const stations=Object.fromEntries(['1m','6m'].map(p=>[p,{low:[],missing:[...names],error:'지점별 평년비 미확보'}]));const data={date,maps:rows.map(x=>x.value),stations,source:'github',older:+base-+date>86400000};attachmentCache.set(key,{at:Date.now(),data});while(attachmentCache.size>16)attachmentCache.delete(attachmentCache.keys().next().value);return data;}
  }
  const old=[...attachmentCache.values()].map(x=>x.data).filter(x=>valid(stamp(x.date))).sort((a,b)=>+b.date-+a.date)[0];if(old)return {...old,fallback:true};throw Error('GitHub 붙임 지도 미확보');
 }
 async function loadAttachment(start){
  const today=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
  const base=new Date(today+'T00:00:00Z'),key=stamp(base); let date;
- if(process.env.RENDER==='true'){const saved=attachmentCache.get(key);if(saved&&Date.now()-saved.at<300000)return saved.data;return loadGithubAttachment(base,key);}
+ if(process.env.RENDER==='true'||process.env.ATTACHMENT_SOURCE==='github'){const saved=attachmentCache.get(key);if(saved?.data.source==='github'&&Date.now()-saved.at<(saved.data.older?60000:300000))return saved.data;return loadGithubAttachment(base,key);}
  const cached=attachmentCache.get(key);if(cached&&Date.now()-cached.at<900000&&Object.values(cached.data.stations).every(x=>!x.error&&!x.missing.length))return cached.data;
  const specs=[[3,'kma_accrn','1m'],[4,'kma_accrn','6m'],[5,'kma_rnrate','1m'],[6,'kma_rnrate','6m']];
  const deadline=Date.now()+90000;
@@ -1083,7 +1162,8 @@ app.post('/api/fire-risk',async(req,res)=>{
 app.get('/api/radar-frame',async(req,res)=>{try{const tm=String(req.query.tm||'');if(!/^\d{12}$/.test(tm))throw Error('레이더 시각 오류');const ms=parseKST(`${tm.slice(0,4)}-${tm.slice(4,6)}-${tm.slice(6,8)}T${tm.slice(8,10)}:${tm.slice(10)}`);if(ms>Date.now()||ms%3600000)throw Error('정각 과거 시각만 지원');if(!process.env.KMA_API_KEY)throw Error('API 키 미설정');const u=new URL('https://apihub.kma.go.kr/api/typ04/url/rdr_cmp_file.php');u.search=new URLSearchParams({tm,data:'img',cmp:'cmb',authKey:process.env.KMA_RADAR_API_KEY||process.env.KMA_API_KEY});const r=await fetch(u,{signal:requestSignal(12000)});console.log('[RADAR]',tm,'HTTP',r.status);if(r.status===403||r.status===401)throw Error('레이더 API HTTP '+r.status+' — API허브 이미지자료 활용신청 및 인증키 권한을 확인하세요.');if(!r.ok)throw Error('레이더 API HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const png=b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));const jpg=b[0]===255&&b[1]===216;if(!png&&!jpg)throw Error('레이더 이미지 미확보 (API 활용 권한 확인)');res.set('Cache-Control','private, max-age=86400');res.type(png?'png':'jpeg').send(b);}catch(e){res.status(502).json({error:e.message});}});
 // Temporary fixed-source GitHub image connectivity diagnostic; no production data changes.
 app.get('/api/diagnostic/github-maps', async (req,res)=>{
- const date='20261213', started=Date.now();
+ const date=String(req.query.date||stamp(new Date(Date.now()+9*3600000-86400000))), started=Date.now();
+ if(!/^\d{8}$/.test(date))return res.status(400).json({error:'날짜 형식 오류'});
  const names=['kma_accrn_1m','kma_rnrate_1m','kma_accrn_6m','kma_rnrate_6m'];
  const rows=await Promise.all(names.map(async name=>{
   const file=`${name}_${date}.png`, t=Date.now();
@@ -1098,5 +1178,5 @@ app.get('/api/diagnostic/github-maps', async (req,res)=>{
  console.log('[GitHub 평년비 진단]',JSON.stringify(result));
  res.set('Cache-Control','no-store').json(result);
 });
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.14\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.25\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
