@@ -46,7 +46,7 @@ app.use((req,res,next)=>{
 function checkCancel(){requestContext.getStore()?.throwIfAborted();}
 function requestSignal(ms){const signal=requestContext.getStore();return signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);}
 app.use(express.static(path.join(__dirname,'public')));
-// Local API health: shared, throttled, independent of report data/cache.
+// API health: shared, throttled, independent of report data/cache.
 const apiHealth={hour:{state:'checking',failures:0},day:{state:'checking',failures:0}};
 let healthJob=null,healthLast=0,healthBusy=0,healthAbort=null;
 function healthRecord(kind,ok,ms,reason=''){
@@ -64,8 +64,7 @@ async function healthProbe(kind,signal){
 }
 app.use((req,res,next)=>{if(['/api/preview','/api/daily-probe','/api/report'].includes(req.path)){healthBusy++;healthAbort?.abort();let ended=false;const done=()=>{if(!ended){ended=true;healthBusy--;}};res.once('finish',done);res.once('close',done);}next();});
 app.get('/api/health-rain',async(req,res)=>{
- if(process.env.RENDER==='true')return res.json({disabled:true});
- if(!healthBusy&&!healthJob&&Date.now()-healthLast>=(req.query.refresh==='1'?10000:60000)){
+ if(!healthBusy&&!healthJob&&Date.now()-healthLast>=(req.query.refresh==='1'&&process.env.RENDER!=='true'?10000:60000)){
   healthAbort=new AbortController();const signal=healthAbort.signal;healthLast=Date.now();
   healthJob=Promise.all([healthProbe('hour',signal),healthProbe('day',signal)]).finally(()=>{healthJob=null;healthAbort=null;});
  }
@@ -1178,5 +1177,5 @@ app.get('/api/diagnostic/github-maps', async (req,res)=>{
  console.log('[GitHub 평년비 진단]',JSON.stringify(result));
  res.set('Cache-Control','no-store').json(result);
 });
-const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.26\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
+const server = app.listen(PORT,()=>{const msg=`[서버 정상 실행] V1.2.27\n부울경 강수량 현황 및 기상전망\n접속 주소: http://localhost:${PORT}\n사용 포트: ${PORT}\n● 서버 작동 중`;console.log(msg);if(process.env.RENDER !== 'true')process.stdout.write(msg+`\n로그 저장: logs/rainfall-${new Date(Date.now()+9*3600000).toISOString().slice(0,10)}.log\n`);});
 server.on('error',err=>{const msg=`[서버 실행 실패] 포트 ${PORT}: ${err.message}`;console.error(msg);if(process.env.RENDER !== 'true')process.stderr.write(msg+'\n');process.exitCode=1;});
